@@ -33,6 +33,11 @@ import com.cleanroommc.modularui.widgets.textfield.TextFieldWidget
 import industries.angelic.vintageresourcify.VintageResourcify
 import industries.angelic.vintageresourcify.config.Config
 import industries.angelic.vintageresourcify.gui.CloseButtonDrawable
+import industries.angelic.vintageresourcify.gui.CONFIG_BUTTON_RIGHT
+import industries.angelic.vintageresourcify.gui.CONFIG_BUTTON_SIZE
+import industries.angelic.vintageresourcify.gui.CONFIG_BUTTON_TOP
+import industries.angelic.vintageresourcify.gui.ConfigButtonDrawable
+import industries.angelic.vintageresourcify.gui.openConfigScreen
 import industries.angelic.vintageresourcify.gui.CLOSE_BUTTON_RIGHT
 import industries.angelic.vintageresourcify.gui.CLOSE_BUTTON_SIZE
 import industries.angelic.vintageresourcify.gui.CLOSE_BUTTON_TOP
@@ -48,6 +53,7 @@ import industries.angelic.vintageresourcify.gui.sodiumTextField
 import industries.angelic.vintageresourcify.gui.sodiumTransparent
 import industries.angelic.vintageresourcify.platform.Platform
 import industries.angelic.vintageresourcify.services.IProject
+import industries.angelic.vintageresourcify.services.IService
 import industries.angelic.vintageresourcify.services.ProjectType
 import industries.angelic.vintageresourcify.services.ServiceRegistry
 import industries.angelic.vintageresourcify.util.AsyncIcon
@@ -277,6 +283,9 @@ class BrowseScreen(
     // and rebuild the filter sidebar. The sidebar is fully driven by the
     // service contract (getCategories + getSortOptions) so adding a new
     // platform requires no UI changes.
+    // Assigned after rebuildFilters, whose platform dropdown calls it.
+    var selectService: (IService) -> Unit = {}
+
     fun rebuildFilters() {
         categoryNames.clear()
         sortNames.clear()
@@ -320,15 +329,8 @@ class BrowseScreen(
             opt.onMousePressed { b ->
                 if (b == 0) {
                     if (svc !== service) {
-                        service = svc
-                        defaultSortKey = service.getSortOptions().keys.firstOrNull() ?: ""
-                        currentSort = defaultSortKey
-                        selectedCategories.clear()
-                        currentMcVersions = listOf(Platform.getMcVersion())
                         platformPopup.setEnabled(false)
-                        rebuildFilters()
-                        filtersList.scrollArea.scrollY?.scrollTo(filtersList.scrollArea, 0)
-                        loadPage(append = false)
+                        selectService(svc)
                     } else {
                         platformPopup.setEnabled(false)
                         val panel = filtersList.panel
@@ -469,6 +471,21 @@ class BrowseScreen(
         }
     }
 
+    // A new platform throws away the current filter state (its categories and sort keys are platform-specific)
+    // and reloads.
+    selectService = { svc ->
+        if (svc !== service) {
+            service = svc
+            defaultSortKey = service.getSortOptions().keys.firstOrNull() ?: ""
+            currentSort = defaultSortKey
+            selectedCategories.clear()
+            currentMcVersions = listOf(Platform.getMcVersion())
+            rebuildFilters()
+            filtersList.scrollArea.scrollY?.scrollTo(filtersList.scrollArea, 0)
+            loadPage(append = false)
+        }
+    }
+
     fun switchType(t: ProjectType) {
         if (t == currentType) return
         currentType = t
@@ -515,6 +532,26 @@ class BrowseScreen(
             } else false
         }
     closeButton.tooltip().addLine(localize("resourcify.screens.close"))
+
+    val configButton = SimpleButton()
+        .top(CONFIG_BUTTON_TOP).right(CONFIG_BUTTON_RIGHT).size(CONFIG_BUTTON_SIZE, CONFIG_BUTTON_SIZE)
+        .disableThemeBackground(true)
+        .disableHoverThemeBackground(true)
+        .overlay(ConfigButtonDrawable(false))
+        .hoverOverlay(ConfigButtonDrawable(true))
+        .onMousePressed { b ->
+            if (b == 0) {
+                // Show a newly chosen default platform as soon as this screen is back.
+                val defaultBefore = Config.instance.defaultService
+                openConfigScreen {
+                    if (Config.instance.defaultService != defaultBefore) {
+                        selectService(ServiceRegistry.getDefaultService(currentType))
+                    }
+                }
+                true
+            } else false
+        }
+    configButton.tooltip().addLine(localize("resourcify.config.title"))
 
     // Search fires automatically on idle via the tick-driven debounce below;
     // Enter still triggers an immediate search through searchBox's key handler.
@@ -564,6 +601,7 @@ class BrowseScreen(
         // versionDropdownHolder is declared LAST so its open dropdown menu
         // paints over filtersList instead of being hidden behind it.
         .child(versionDropdownHolder)
+        .child(configButton)
         .child(closeButton)
 })
 

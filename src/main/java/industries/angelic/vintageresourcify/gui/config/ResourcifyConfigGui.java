@@ -12,6 +12,8 @@ import cpw.mods.fml.client.config.GuiConfig;
 import cpw.mods.fml.client.config.IConfigElement;
 import industries.angelic.vintageresourcify.VintageResourcify;
 import industries.angelic.vintageresourcify.config.Config;
+import industries.angelic.vintageresourcify.services.IService;
+import industries.angelic.vintageresourcify.services.ServiceRegistry;
 
 /**
  * Vanilla-Forge-style settings UI. Each element subclasses
@@ -29,6 +31,23 @@ public class ResourcifyConfigGui extends GuiConfig {
 
     private static List<IConfigElement> buildElements() {
         List<IConfigElement> list = new ArrayList<>();
+        list.add(
+            new DummyConfigElement<String>(
+                "defaultService",
+                Config.Companion.getInstance()
+                    .getDefaultService(),
+                ConfigGuiType.STRING,
+                "resourcify.config.default-service",
+                serviceNames()) {
+
+                @Override
+                public void set(String value) {
+                    super.set(value);
+                    Config.Companion.getInstance()
+                        .setDefaultService(value);
+                    Config.Companion.save(Config.Companion.getInstance());
+                }
+            });
         list.add(
             new DummyConfigElement<Boolean>(
                 "debugMode",
@@ -129,4 +148,11 @@ public class ResourcifyConfigGui extends GuiConfig {
         return list;
     }
 
+    // Built-in, configured and addon platforms, so Forge cycles through them.
+    private static String[] serviceNames() {
+        return ServiceRegistry.INSTANCE.getAllServices()
+            .stream()
+            .map(IService::getName)
+            .toArray(String[]::new);
+    }
 }

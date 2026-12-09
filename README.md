@@ -59,6 +59,7 @@ Maven coordinates: `industries.angelic.vintageresourcify:VintageResourcify:<vers
 
 * Resourcify by DeDiamondPro
 * [Catalogue-Vintage](https://github.com/RuiXuqi/Catalogue-Vintage) for globe icon
+* Config button from [Waystones-X](https://github.com/AngelicIndustries/WaystonesFork), based on [BetterWaystonesMenu](https://github.com/Loxoz/BetterWaystonesMenu) by Loxoz
 * [GT:NH buildscript](https://github.com/GTNewHorizons/ExampleMod1.7.10)
 * Sounds: [Zapsplat](https://www.zapsplat.com) ([License](https://www.zapsplat.com/license-type/standard-license/))
 
@@ -67,6 +68,7 @@ Maven coordinates: `industries.angelic.vintageresourcify:VintageResourcify:<vers
 `LGPLv3`.
 
 * [Resourcify assets and code are licensed under GPLv3](https://github.com/DeDiamondPro/Resourcify/blob/master/LICENSE).
+* [BetterWaystonesMenu textures are licensed under MIT](https://github.com/Loxoz/BetterWaystonesMenu/blob/1.18.2/LICENSE).
 
 ## Buy me some creatine
 
