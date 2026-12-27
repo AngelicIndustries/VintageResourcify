@@ -1,12 +1,10 @@
 package industries.angelic.vintageresourcify.mixins.early.angelica;
 
-import net.coderbot.iris.gui.element.ShaderPackSelectionList;
 import net.coderbot.iris.gui.screen.ShaderPackScreen;
 import net.minecraft.client.gui.GuiScreen;
 
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
-import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
@@ -26,26 +24,11 @@ import industries.angelic.vintageresourcify.util.IrisHelper;
 public class MixinShaderPackScreen extends GuiScreen implements ShaderPackPreview {
 
     @Shadow(remap = false)
-    private ShaderPackSelectionList shaderPackList;
-
-    @Shadow(remap = false)
     private boolean guiHidden;
-
-    @Unique
-    private int resourcify$refreshTimer;
 
     @Override
     public boolean resourcify$isPreviewActive() {
         return this.guiHidden;
-    }
-
-    @Override
-    public void updateScreen() {
-        super.updateScreen();
-        if (++this.resourcify$refreshTimer >= 100) {
-            this.resourcify$refreshTimer = 0;
-            if (this.shaderPackList != null) this.shaderPackList.refresh();
-        }
     }
 
     @Inject(method = "drawScreen", at = @At("HEAD"))
