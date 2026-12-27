@@ -61,6 +61,9 @@ import industries.angelic.vintageresourcify.util.DownloadResolver
 import industries.angelic.vintageresourcify.util.DownloadResult
 import industries.angelic.vintageresourcify.util.InstalledPackLookup
 import industries.angelic.vintageresourcify.util.LocalIndex
+import industries.angelic.vintageresourcify.util.PackFiles
+import industries.angelic.vintageresourcify.util.Utils
+import industries.angelic.vintageresourcify.util.PackCompatibility
 import industries.angelic.vintageresourcify.util.MarkdownRenderer
 import industries.angelic.vintageresourcify.util.ResourcifySounds
 import industries.angelic.vintageresourcify.util.ShaderGuiHelper
@@ -392,7 +395,7 @@ class ProjectScreen(
     packsFolder: File,
     sourceParent: GuiScreen?,
     platformId: String,
-    initialMcVersion: String = Platform.getMcVersion(),
+    initialMcVersion: String? = Platform.getMcVersion(),
 ) : ResourcifyScreen({ _ ->
     VintageResourcify.LOG.info("ProjectScreen lambda entry: project={}", project.getId())
     val style = ResourcifyStyle.palette(Config.instance.markdownTheme)
@@ -499,31 +502,33 @@ class ProjectScreen(
         downloadOverlay.setEnabled(false)
     }
 
-    fun inferUpdateTrack(selected: String?, version: IVersion): String? {
-        if (selected != null) return selected
-        val supported = version.getMinecraftVersions()
-        val running = Platform.getMcVersion()
-        if (running in supported) return running
-        return supported.sortedWith(Comparator(::compareVersionDesc)).firstOrNull()
-    }
+    fun compatibility(version: IVersion) = PackCompatibility.assess(type, version)
 
-    fun completeDownload(version: IVersion, target: File, result: DownloadResult?, error: Throwable?) {
+    fun completeDownload(version: IVersion, target: File, result: DownloadResult?, error: Throwable?, duplicate: Boolean = false, sha: String? = null) {
         if (selectedDownloadVersion[0] !== version) return
         when {
             error != null || result == DownloadResult.FAILED -> {
                 VintageResourcify.LOG.warn("Download failed for {}", version.getFileName(), error)
-                setDownloadState(DownloadPanelState.FAILED, localize("resourcify.download.failed"))
+                setDownloadState(DownloadPanelState.FAILED, localize((error as? PackFiles.Invalid)?.reason ?: "resourcify.download.failed"))
             }
             result == DownloadResult.CANCELLED ->
                 setDownloadState(DownloadPanelState.CANCELLED, localize("resourcify.download.cancelled"))
             else -> {
+                if (duplicate) {
+                    downloadedFile[0] = target
+                    setDownloadState(DownloadPanelState.DONE, localize("resourcify.pack.duplicate", target.name))
+                    return
+                }
                 try {
-                    LocalIndex.forFolder(packsFolder).record(
+                    LocalIndex.forFolder(packsFolder).recordVerified(
                         target,
                         platformId,
                         project.getId(),
                         version,
-                        inferUpdateTrack(selectedMcVersion[0], version),
+                        Platform.getMcVersion(),
+                        previous = null,
+                        sha = sha,
+                        label = version.getVersionNumber() ?: version.getName(),
                     )
                 } catch (e: Throwable) {
                     VintageResourcify.LOG.warn("Failed to record install index entry", e)
@@ -539,7 +544,7 @@ class ProjectScreen(
                     }
                 }
                 downloadedFile[0] = target
-                setDownloadState(DownloadPanelState.DONE, localize("resourcify.download.complete"))
+                setDownloadState(DownloadPanelState.DONE, localize("resourcify.download.saved", target.name))
                 installedProject[0] = true
                 refreshVersionsHolder[0]?.invoke()
                 playDownloadChime()
@@ -568,6 +573,10 @@ class ProjectScreen(
             }
             return
         }
+        if (InstalledPackLookup.isVersionInstalled(installedEntries(), platformId, version)) {
+            downloadStatus[0] = localize("resourcify.version.installed")
+            return
+        }
         val target = try {
             DownloadResolver.targetFile(packsFolder, version)
         } catch (e: Exception) {
@@ -589,13 +598,36 @@ class ProjectScreen(
                     browserDownloadUrl[0] = resolved.url
                     setDownloadState(DownloadPanelState.BROWSER, localize("resourcify.download.browser_required"))
                 } else {
-                    if (!packsFolder.exists()) packsFolder.mkdirs()
-                    if (!isShader && target.exists()) Platform.closeResourcePack(target)
+                    val stage = try {
+                        PackFiles.stage(packsFolder)
+                    } catch (e: Exception) {
+                        completeDownload(version, target, DownloadResult.FAILED, e)
+                        return@func_152344_a
+                    }
                     downloadUrl[0] = resolved.url
                     setDownloadState(DownloadPanelState.DOWNLOADING, localize("resourcify.download.starting"))
-                    DownloadManager.downloadResolved(platformId, target, resolved).whenComplete { result, failure ->
-                        Minecraft.getMinecraft().func_152344_a {
-                            if (token == downloadRequestToken) completeDownload(version, target, result, failure)
+                    DownloadManager.downloadResolved(platformId, stage, resolved).whenCompleteAsync { result, failure ->
+                        var sha: String? = null
+                        val error = if (failure == null && result == DownloadResult.SUCCESS) {
+                            runCatching {
+                                PackFiles.validate(stage, type)
+                                sha = checkNotNull(Utils.getSha1(stage))
+                            }.exceptionOrNull()
+                        } else failure
+                        Minecraft.getMinecraft().func_152344_a publish@{
+                            try {
+                                if (token != downloadRequestToken) return@publish
+                                if (error != null || result != DownloadResult.SUCCESS) {
+                                    completeDownload(version, target, result, error)
+                                } else {
+                                    val install = PackFiles.install(stage, target, sha)
+                                    completeDownload(version, install.file, result, null, install.duplicate, sha)
+                                }
+                            } catch (e: Exception) {
+                                completeDownload(version, target, DownloadResult.FAILED, e)
+                            } finally {
+                                stage.delete()
+                            }
                         }
                     }
                 }
@@ -694,22 +726,22 @@ class ProjectScreen(
         val nameW = (verColW - nameRight).coerceAtLeast(40)
         val fr = Minecraft.getMinecraft().fontRenderer
         matching.forEach { version: IVersion ->
-            val rawName = version.getName()
+            val review = compatibility(version)
+            val rawName = (if (review != PackCompatibility.MATCH) "\u00a76! \u00a7r" else "") + version.getName()
             val installed = InstalledPackLookup.isVersionInstalled(projectInstalls, platformId, version)
-            val installedSuffix = if (installed) " §7(${localize("resourcify.version.installed")})§r" else ""
-            val installedSuffixWidth = if (fr != null) fr.getStringWidth(installedSuffix) else 0
-            val versionNameW = (nameW - installedSuffixWidth).coerceAtLeast(20)
+            val versionNameW = nameW
             val truncated = fr != null && fr.getStringWidth(rawName) > versionNameW
             val displayName = if (truncated)
                 fr.trimStringToWidth(rawName, (versionNameW - fr.getStringWidth("...")).coerceAtLeast(10)) + "..."
             else rawName
-            val nameWidget = TextWidget(IKey.str(displayName + installedSuffix))
+            val nameWidget = TextWidget(IKey.str(displayName))
                 .left(nameLeft).width(nameW).heightRel(1f)
                 .color(accent)
                 .alignment(com.cleanroommc.modularui.utils.Alignment.CenterLeft)
             if (truncated) {
                 nameWidget.tooltip().addLine(rawName)
             }
+            nameWidget.tooltip().addLine(version.getVersionType().localizedName + " - " + localize(review.label))
             val row = Flow.row()
                 .widthRel(1f).height(22).margin(0, 0, 0, 3)
                 .sodiumSurface(rowBackground)
@@ -718,10 +750,10 @@ class ProjectScreen(
                     SimpleButton()
                         .size(buttonW, 16).right(buttonRightInset).top(3)
                         .sodiumButton(style)
-                        .overlay(IKey.str(localize("resourcify.download.download")))
+                        .overlay(IKey.str(localize(if (installed) "resourcify.version.installed" else "resourcify.download.download")))
                         .onMousePressed { btn ->
                             if (btn == 0) {
-                                openDownloadPanel(version)
+                                if (!installed) openDownloadPanel(version)
                                 true
                             } else false
                         }
@@ -738,6 +770,9 @@ class ProjectScreen(
                     VintageResourcify.LOG.warn("Failed to load versions for project {}", project.getId(), error)
                     versionsList.removeAll()
                     versionsList.child(TextWidget(IKey.str(localize("resourcify.project.failed_versions"))).color(accent))
+                    versionsList.child(SimpleButton().widthRel(1f).height(18).sodiumButton(style)
+                        .overlay(IKey.str(localize("resourcify.download.retry")))
+                        .onMousePressed { b -> if (b == 0) { loadVersions(); true } else false })
                     return@func_152344_a
                 }
                 allVersions[0] = versions
@@ -1108,7 +1143,8 @@ class ProjectScreen(
             when (downloadState[0]) {
                 DownloadPanelState.BROWSER -> localize("resourcify.download.open_browser")
                 DownloadPanelState.FAILED, DownloadPanelState.CANCELLED -> localize("resourcify.download.retry")
-                else -> localize("resourcify.download.download")
+                else -> localize(if (selectedDownloadVersion[0]?.let { compatibility(it) } == PackCompatibility.MATCH)
+                    "resourcify.download.download" else "resourcify.download.anyway")
             }
         })
         .onMousePressed { btn ->
@@ -1177,7 +1213,10 @@ class ProjectScreen(
         )
         .child(
             TextWidget(IKey.dynamic {
-                localize("resourcify.download.size", formatFileSize(selectedDownloadVersion[0]?.getFileSize()))
+                val version = selectedDownloadVersion[0]
+                trimPanelText(localize("resourcify.download.size", formatFileSize(version?.getFileSize())) +
+                    " - " + version?.getVersionType()?.localizedName.orEmpty() + " - " +
+                    version?.let { localize(compatibility(it).label) }.orEmpty(), downloadTextW)
             })
                 .top(downloadPanelTop + 54).left(downloadInnerLeft)
                 .width(downloadTextW).height(10)
@@ -1187,14 +1226,8 @@ class ProjectScreen(
         .child(
             TextWidget(IKey.dynamic {
                 val version = selectedDownloadVersion[0]
-                val track = version?.let { inferUpdateTrack(selectedMcVersion[0], it) }
-                    ?: Platform.getMcVersion()
-                localize(
-                    if (version != null && Platform.getMcVersion() !in version.getMinecraftVersions()) {
-                        "resourcify.download.update_track_review"
-                    } else "resourcify.download.update_track",
-                    track,
-                )
+                val tags = version?.getMinecraftVersions().orEmpty().joinToString(", ").ifBlank { "?" }
+                trimPanelText(localize("resourcify.download.preference", Platform.getMcVersion(), tags), downloadTextW)
             })
                 .top(downloadPanelTop + 66).left(downloadInnerLeft)
                 .width(downloadTextW).height(10)

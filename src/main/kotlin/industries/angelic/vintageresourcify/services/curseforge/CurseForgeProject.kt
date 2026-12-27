@@ -92,7 +92,7 @@ data class CurseForgeProject(
     override fun getGalleryImages(): CompletableFuture<List<IGalleryImage>> = supply { screenshots }
     override fun canBeInstalled(): Boolean = allowModDistribution ?: true
     override fun getVersions(): CompletableFuture<List<IVersion>> {
-        return (versionsRequest ?: supplyAsync {
+        return (versionsRequest?.takeUnless { it.isCompletedExceptionally } ?: supplyAsync {
             URL("${service().apiUrl}/mods/$id/files")
                 .getJson<Versions>(headers = service().requestHeaders())
                 ?.data?.onEach { it.bindService(service()) }

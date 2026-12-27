@@ -140,6 +140,12 @@ class BrowseScreen(
     var loadedCount = 0
     var totalCount = 0
     var loadingPage = false
+    var searchGeneration = 0
+    var filtersGeneration = 0
+    data class Tab(val service: IService, val query: String, val sort: String, val categories: Set<String>,
+        val versions: List<String>, val projects: List<IProject>, val total: Int, val scroll: Int)
+    val tabs = mutableMapOf<ProjectType, Tab>()
+    val shownProjects = mutableListOf<IProject>()
     var currentQuery = ""
     var loadMoreBtn: IWidget? = null
     // Search-as-you-type debounce. The tick-driven onUpdateListener on the
@@ -166,11 +172,16 @@ class BrowseScreen(
     val categoryNames = mutableMapOf<String, String>()
     val sortNames = mutableMapOf<String, String>()
 
-    fun loadPage(append: Boolean) {
-        if (loadingPage) return
+    fun loadPage(append: Boolean, restore: Tab? = null) {
+        if (append && loadingPage) return
+        val request = ++searchGeneration
+        val provider = service
         loadingPage = true
         if (!append) {
             resultsList.removeAll()
+            shownProjects.clear()
+            loadMoreBtn = null
+            resultsList.scrollArea.scrollY?.scrollTo(resultsList.scrollArea, 0)
             loadedCount = 0
             totalCount = 0
             currentQuery = searchBox.text ?: ""
@@ -194,48 +205,70 @@ class BrowseScreen(
         val sortAtRequest = currentSort
         val categoriesAtRequest = selectedCategories.toList()
         val mcVersionsAtRequest = currentMcVersions
-        MultiThreading.supplyAsync {
-            try {
-                service.search(query, sortAtRequest, mcVersionsAtRequest, categoriesAtRequest, offset, typeAtRequest)
-            } catch (e: Exception) {
-                VintageResourcify.LOG.warn("Search failed", e)
-                null
+        fun display(projects: List<IProject>?, total: Int) {
+            if (request != searchGeneration) return
+            loadingPage = false
+            if (!append) resultsList.removeAll()
+            else loadMoreBtn?.let { resultsList.remove(it); loadMoreBtn = null }
+            if (projects == null) {
+                val retry = SimpleButton().left(0).right(10).height(20).sodiumButton(style)
+                    .overlay(IKey.str(localize("resourcify.browse.retry", provider.getName())))
+                    .onMousePressed { b -> if (b == 0) { loadPage(append); true } else false }
+                resultsList.child(retry)
+                loadMoreBtn = retry
+                return
             }
-        }.thenAccept { result ->
+            totalCount = total
+            if (loadedCount == 0 && projects.isEmpty()) {
+                resultsList.child(TextWidget(IKey.str(localize("resourcify.browse.no_results"))).color(style.textSecondary))
+                if (currentMcVersions.isNotEmpty()) {
+                    resultsList.child(SimpleButton().left(0).right(10).height(20).sodiumButton(style)
+                        .overlay(IKey.str(localize("resourcify.browse.all_versions")))
+                        .onMousePressed { b ->
+                            if (b == 0) {
+                                currentMcVersions = emptyList()
+                                loadPage(false)
+                                true
+                            } else false
+                        })
+                }
+                return
+            }
+            shownProjects.addAll(projects)
+            val platformIdAtRequest = provider.getPlatformId()
+            val mcVersionAtRequest = mcVersionsAtRequest.firstOrNull()
+            projects.forEach { project ->
+                resultsList.child(buildCard(project, typeAtRequest, folderAtRequest, sourceParent, platformIdAtRequest, mcVersionAtRequest, style))
+            }
+            loadedCount += projects.size
+            if (loadedCount < totalCount && projects.isNotEmpty()) {
+                val btn = SimpleButton()
+                    // Right margin clears the ListWidget scrollbar. Cards
+                    // don't need this because their content uses
+                    // right(INNER_PAD); the button is a single
+                    // edge-to-edge overlay and would otherwise paint
+                    // under the scrollbar track.
+                    .left(0).right(10).height(20).margin(0, 0, 0, CARD_GAP)
+                    .sodiumButton(style)
+                    .overlay(IKey.str(localize("resourcify.browse.load_more", loadedCount, totalCount)))
+                    .onMousePressed { b -> if (b == 0) { loadPage(append = true); true } else false }
+                resultsList.child(btn)
+                loadMoreBtn = btn
+            }
+        }
+        if (restore != null && restore.projects.isNotEmpty()) {
+            display(restore.projects, restore.total)
+            val panel = resultsList.panel
+            if (panel != null && panel.isValid) com.cleanroommc.modularui.widget.WidgetTree.resizeInternal(panel.resizer(), false)
+            resultsList.scrollArea.scrollY?.scrollTo(resultsList.scrollArea, restore.scroll)
+            return
+        }
+        MultiThreading.supplyAsync {
+            provider.search(query, sortAtRequest, mcVersionsAtRequest, categoriesAtRequest, offset, typeAtRequest)
+        }.whenComplete { result, error ->
             Minecraft.getMinecraft().func_152344_a {
-                // If the user switched tabs while the request was in flight,
-                // ignore the stale results entirely.
-                if (typeAtRequest != currentType) return@func_152344_a
-                loadingPage = false
-                if (!append) resultsList.removeAll()
-                else loadMoreBtn?.let { resultsList.remove(it); loadMoreBtn = null }
-
-                val projects: List<IProject> = result?.projects ?: emptyList()
-                totalCount = result?.totalCount ?: loadedCount
-                if (loadedCount == 0 && projects.isEmpty()) {
-                    resultsList.child(TextWidget(IKey.str(localize("resourcify.browse.no_results"))).color(style.textSecondary))
-                    return@func_152344_a
-                }
-                val platformIdAtRequest = service.getPlatformId()
-                val mcVersionAtRequest = mcVersionsAtRequest.firstOrNull() ?: Platform.getMcVersion()
-                projects.forEach { project ->
-                    resultsList.child(buildCard(project, typeAtRequest, folderAtRequest, sourceParent, platformIdAtRequest, mcVersionAtRequest, style))
-                }
-                loadedCount += projects.size
-                if (loadedCount < totalCount && projects.isNotEmpty()) {
-                    val btn = SimpleButton()
-                        // Right margin clears the ListWidget scrollbar. Cards
-                        // don't need this because their content uses
-                        // right(INNER_PAD); the button is a single
-                        // edge-to-edge overlay and would otherwise paint
-                        // under the scrollbar track.
-                        .left(0).right(10).height(20).margin(0, 0, 0, CARD_GAP)
-                        .sodiumButton(style)
-                        .overlay(IKey.str(localize("resourcify.browse.load_more", loadedCount, totalCount)))
-                        .onMousePressed { b -> if (b == 0) { loadPage(append = true); true } else false }
-                    resultsList.child(btn)
-                    loadMoreBtn = btn
-                }
+                if (error != null) VintageResourcify.LOG.warn("Search failed", error)
+                display(result?.projects, result?.totalCount ?: 0)
             }
         }
     }
@@ -287,6 +320,7 @@ class BrowseScreen(
     var selectService: (IService) -> Unit = {}
 
     fun rebuildFilters() {
+        val generation = ++filtersGeneration
         categoryNames.clear()
         sortNames.clear()
         filtersList.removeAll()
@@ -361,27 +395,22 @@ class BrowseScreen(
         versionDropdownHolder.child(versionPlaceholder)
         val typeAtVersions = currentType
         val serviceAtVersions = service
-        service.getMinecraftVersions().thenAccept { versions ->
+        service.getMinecraftVersions().exceptionally { emptyMap() }.thenAccept { versions ->
             Minecraft.getMinecraft().func_152344_a {
-                if (typeAtVersions != currentType || serviceAtVersions !== service) return@func_152344_a
+                if (generation != filtersGeneration || typeAtVersions != currentType || serviceAtVersions !== service) return@func_152344_a
                 val ordered = LinkedHashMap<String, String>()
                 val mcv = Platform.getMcVersion()
-                if (versions.containsKey(mcv)) ordered[mcv] = versions[mcv] ?: mcv
+                ordered[mcv] = versions[mcv] ?: mcv
+                ordered[""] = localize("resourcify.project.any_version")
                 versions.forEach { (id, name) -> ordered.putIfAbsent(id, name) }
-                // Keep the dropdown's display in sync with whatever the
-                // search uses. If the user picked a non-default version
-                // and the screen rebuilds (type switch resets to default,
-                // but other rebuild paths might preserve it), the visible
-                // button should match the filter state.
-                val preselected = currentMcVersions.firstOrNull()?.takeIf { ordered.containsKey(it) }
-                val selectedId = arrayOf(preselected ?: if (ordered.containsKey(mcv)) mcv else ordered.keys.first())
+                fun selectedId() = currentMcVersions.firstOrNull().orEmpty()
                 val popup = SimpleList()
                     .top(70).left(0).widthRel(1f).height(135)
                     .sodiumSurface(style.popup)
                 popup.setEnabled(false)
                 val button = SimpleButton().widthRel(1f).height(14).top(54).left(0)
                     .sodiumButton(style)
-                button.overlay(IKey.dynamic { "${ordered[selectedId[0]] ?: selectedId[0]}  v" })
+                button.overlay(IKey.dynamic { "${ordered[selectedId()] ?: selectedId()}  v" })
                 button.onMousePressed { b ->
                     if (b == 0) {
                         popup.setEnabled(!popup.isEnabled)
@@ -394,12 +423,11 @@ class BrowseScreen(
                 }
                 for ((id, name) in ordered) {
                     val opt = SimpleButton().widthRel(1f).height(12)
-                        .sodiumSelectorItem(style) { selectedId[0] == id }
-                    opt.overlay(IKey.dynamic { if (selectedId[0] == id) "§f§l$name§r" else "§7$name§r" })
+                        .sodiumSelectorItem(style) { selectedId() == id }
+                    opt.overlay(IKey.dynamic { if (selectedId() == id) "\u00a7f\u00a7l$name\u00a7r" else "\u00a77$name\u00a7r" })
                     opt.onMousePressed { b ->
                         if (b == 0) {
-                            selectedId[0] = id
-                            currentMcVersions = listOf(id)
+                            currentMcVersions = listOfNotNull(id.takeIf { it.isNotEmpty() })
                             popup.setEnabled(false)
                             val panel = filtersList.panel
                             if (panel != null && panel.isValid) {
@@ -445,9 +473,9 @@ class BrowseScreen(
         filtersList.child(loadingMarker)
         val typeAtRequest = currentType
         val serviceAtRequest = service
-        service.getCategories(currentType).thenAccept { groups ->
+        service.getCategories(currentType).exceptionally { emptyMap() }.thenAccept { groups ->
             Minecraft.getMinecraft().func_152344_a {
-                if (typeAtRequest != currentType || serviceAtRequest !== service) return@func_152344_a
+                if (generation != filtersGeneration || typeAtRequest != currentType || serviceAtRequest !== service) return@func_152344_a
                 filtersList.remove(loadingMarker)
                 if (groups.isEmpty()) {
                     filtersList.child(TextWidget(IKey.str("§7${localize("resourcify.browse.no_categories")}§r")).color(style.textSecondary))
@@ -488,17 +516,17 @@ class BrowseScreen(
 
     fun switchType(t: ProjectType) {
         if (t == currentType) return
+        val text = searchBox.text.orEmpty()
+        tabs[currentType] = Tab(service, text, currentSort, selectedCategories.toSet(), currentMcVersions,
+            if (text == currentQuery) shownProjects.toList() else emptyList(), totalCount, resultsList.scrollArea.scrollY?.scroll ?: 0)
         currentType = t
-        service = ServiceRegistry.getDefaultService(t)
-        defaultSortKey = service.getSortOptions().keys.firstOrNull() ?: ""
-        currentSort = defaultSortKey
+        val tab = tabs[t]
+        service = tab?.service ?: ServiceRegistry.getDefaultService(t)
+        currentSort = tab?.sort ?: service.getSortOptions().keys.firstOrNull().orEmpty()
         selectedCategories.clear()
-        // Fully reset the left panel: same default MC version, empty search
-        // query, no saved category selections, default sort. Without these
-        // the previous type's filters silently bleed into the new view
-        // even though the visible pills change.
-        currentMcVersions = listOf(Platform.getMcVersion())
-        searchBox.text = ""
+        selectedCategories.addAll(tab?.categories.orEmpty())
+        currentMcVersions = tab?.versions ?: listOf(Platform.getMcVersion())
+        searchBox.text = tab?.query.orEmpty()
         packsFolder = when (t) {
             ProjectType.IRIS_SHADER -> ShaderGuiHelper.getShaderpacksFolder()
             else -> Minecraft.getMinecraft().resourcePackRepository.dirResourcepacks
@@ -509,7 +537,7 @@ class BrowseScreen(
         // visible from the first option (rather than wherever the user
         // had scrolled in the old type's category list).
         filtersList.scrollArea.scrollY?.scrollTo(filtersList.scrollArea, 0)
-        loadPage(append = false)
+        loadPage(append = false, restore = tab)
     }
     packsTab.onMousePressed { b -> if (b == 0) { switchType(ProjectType.RESOURCE_PACK); true } else false }
     shadersTab.onMousePressed { b -> if (b == 0) { switchType(ProjectType.IRIS_SHADER); true } else false }
@@ -563,16 +591,13 @@ class BrowseScreen(
     // Search-as-you-type. Runs on every client tick (~20Hz) via MUI2's per-
     // widget onUpdate hook. We rely on currentQuery being kept in sync inside
     // loadPage(!append), so a fire only happens when the visible text has
-    // actually diverged from what was last searched. loadingPage guard prevents
-    // overlapping requests; if a previous load is still pending, we just try
-    // again on the next tick.
+    // actually diverged from what was last searched.
     searchBox.onUpdateListener { _ ->
         val current = searchBox.text ?: ""
         if (current != lastObservedText) {
             lastObservedText = current
             lastKeystrokeMs = System.currentTimeMillis()
         } else if (lastKeystrokeMs >= 0 && current != currentQuery
-            && !loadingPage
             && System.currentTimeMillis() - lastKeystrokeMs >= DEBOUNCE_MS) {
             loadPage(append = false)
         }
@@ -612,7 +637,7 @@ private fun buildCard(
     packsFolder: File,
     sourceParent: GuiScreen?,
     platformId: String,
-    initialMcVersion: String,
+    initialMcVersion: String?,
     style: ResourcifyStyle.Palette,
 ): IWidget {
     val card = SimpleButton()

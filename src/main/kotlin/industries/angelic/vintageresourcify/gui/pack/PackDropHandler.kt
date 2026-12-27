@@ -1,22 +1,20 @@
 package industries.angelic.vintageresourcify.gui.pack
 
+import industries.angelic.angellib.util.drop.DropListener
+import industries.angelic.angellib.util.drop.GuiTransitionScheduler
+import industries.angelic.angellib.util.drop.WindowDropTarget
 import industries.angelic.vintageresourcify.VintageResourcify
 import industries.angelic.vintageresourcify.gui.ResourcifyStyle
 import industries.angelic.vintageresourcify.services.ProjectType
 import industries.angelic.vintageresourcify.util.ShaderGuiHelper
+import java.io.File
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.Gui
 import net.minecraft.client.gui.GuiScreen
 import net.minecraft.client.gui.GuiScreenResourcePacks
 import net.minecraft.client.resources.I18n
-import industries.angelic.angellib.util.drop.DropListener
-import industries.angelic.angellib.util.drop.GuiTransitionScheduler
-import industries.angelic.angellib.util.drop.WindowDropTarget
-import java.io.File
 
 object PackDropHandler : DropListener {
-
-    @Volatile private var dragMode = DragMode.NONE
 
     fun register() {
         GuiTransitionScheduler.register()
@@ -25,30 +23,24 @@ object PackDropHandler : DropListener {
     }
 
     override fun onDragBegin() {
-        dragMode = DragMode.NONE
+        if (PackScreensAddition.hasOpenPopup()) return
         val context = currentPackContext() ?: return
-        dragMode = DragMode.PACK_FILE
         PackDropOverlay.show(context.type, context.folder, context.screen)
     }
 
-    override fun onDragPosition(sdlX: Float, sdlY: Float) {
+    override fun onDragPositionMainThread(sdlX: Float, sdlY: Float) {
         PackDropOverlay.updateDropPosition(sdlX, sdlY)
     }
 
-    override fun onDropFile(filePath: String, sdlX: Float, sdlY: Float) {
-        if (dragMode == DragMode.NONE && !PackDropOverlay.isOpen()) return
-        dragMode = DragMode.PACK_FILE
+    override fun onDragFile(filePath: String, sdlX: Float, sdlY: Float) {
+        if (!PackDropOverlay.isOpen()) return
         PackDropOverlay.updateDropPosition(sdlX, sdlY)
         PackDropOverlay.setDroppedFile(filePath)
         VintageResourcify.LOG.info("[PackDropHandler] DROP_FILE x={} y={} file={}", sdlX, sdlY, filePath)
     }
 
     override fun onDragComplete(result: WindowDropTarget.DropResult) {
-        val mode = dragMode
-        dragMode = DragMode.NONE
-        if (mode == DragMode.PACK_FILE || PackDropOverlay.isOpen()) {
-            PackDropOverlay.complete()
-        }
+        if (PackDropOverlay.isOpen()) PackDropOverlay.complete()
     }
 
     private fun currentPackContext(): DropContext? {
@@ -74,14 +66,10 @@ object PackDropHandler : DropListener {
         val type: ProjectType,
         val folder: File,
     )
-
-    private enum class DragMode {
-        NONE,
-        PACK_FILE,
-    }
 }
 
-private object PackDropOverlay {
+// Draw over the host. Switching GuiScreens would discard unsaved choices on initGui.
+internal object PackDropOverlay {
 
     private const val PANEL_WIDTH = 260
     private const val PANEL_HEIGHT = 96
@@ -90,35 +78,34 @@ private object PackDropOverlay {
     private const val ZONE_HEIGHT = 44
     private const val OVERLAY_SCRIM = 0x66000000
 
-    @Volatile private var overlayOpen = false
-    @Volatile private var pendingFilePath: String? = null
-    @Volatile private var sdlX = 0f
-    @Volatile private var sdlY = 0f
-    @Volatile private var hovered = false
+    private var overlayOpen = false
+    private val pendingFiles = mutableListOf<File>()
+    private var sdlX = 0f
+    private var sdlY = 0f
 
     private var activeType: ProjectType? = null
     private var activeFolder: File? = null
     private var parentScreen: GuiScreen? = null
 
-    fun isOpen(): Boolean = overlayOpen
+    fun isOpen(): Boolean {
+        if (overlayOpen && Minecraft.getMinecraft().currentScreen !== parentScreen) dismiss()
+        return overlayOpen
+    }
 
     fun show(type: ProjectType, folder: File, parent: GuiScreen) {
         if (overlayOpen) return
-        pendingFilePath = null
-        hovered = false
+        pendingFiles.clear()
         activeType = type
         activeFolder = folder
         parentScreen = parent
         overlayOpen = true
-        Minecraft.getMinecraft().displayGuiScreen(OverlayScreen(parent, type))
     }
 
     fun dismiss() {
         overlayOpen = false
-        val mc = Minecraft.getMinecraft()
-        if (mc.currentScreen is OverlayScreen) {
-            mc.displayGuiScreen(parentScreen)
-        }
+        pendingFiles.clear()
+        activeType = null
+        activeFolder = null
         parentScreen = null
     }
 
@@ -128,29 +115,26 @@ private object PackDropOverlay {
     }
 
     fun setDroppedFile(path: String) {
-        pendingFilePath = path
+        pendingFiles.add(File(path))
     }
 
     fun complete() {
-        val screen = Minecraft.getMinecraft().currentScreen as? OverlayScreen
-        val accepted = screen?.isDropInside() ?: hovered
-        val filePath = pendingFilePath
+        val screen = parentScreen ?: return
+        val accepted = isDropInside(screen)
+        val files = pendingFiles.toList()
         val type = activeType
         val folder = activeFolder
 
-        pendingFilePath = null
-        activeType = null
-        activeFolder = null
         dismiss()
 
-        if (filePath.isNullOrEmpty() || type == null || folder == null) return
+        if (files.isEmpty() || type == null || folder == null) return
         if (!accepted) {
             VintageResourcify.LOG.info("[PackDropOverlay] Dropped outside zone, ignoring")
             return
         }
 
         GuiTransitionScheduler.nextTick {
-            PackScreensAddition.importPackFile(type, folder, File(filePath))
+            PackScreensAddition.importPackFiles(type, folder, files)
         }
     }
 
@@ -185,67 +169,39 @@ private object PackDropOverlay {
 
     private data class Bounds(val x: Int, val y: Int, val width: Int, val height: Int)
 
-    private class OverlayScreen(
-        private val parent: GuiScreen,
-        private val type: ProjectType,
-    ) : GuiScreen() {
+    private fun isDropInside(screen: GuiScreen): Boolean {
+        val gui = WindowDropTarget.sdlToGuiCoords(sdlX, sdlY)
+        return isInside(zoneBounds(screen.width, screen.height), gui[0], gui[1])
+    }
 
-        override fun setWorldAndResolution(mc: Minecraft, width: Int, height: Int) {
-            super.setWorldAndResolution(mc, width, height)
-            parent.setWorldAndResolution(mc, width, height)
+    fun draw(screen: GuiScreen) {
+        val type = activeType ?: return
+        val width = screen.width
+        val height = screen.height
+        val font = Minecraft.getMinecraft().fontRenderer
+        val hovered = isDropInside(screen)
+        val style = ResourcifyStyle.palette("default")
+        Gui.drawRect(0, 0, width, height, OVERLAY_SCRIM)
+        val panel = panelBounds(width, height)
+        Gui.drawRect(panel.x, panel.y, panel.x + panel.width, panel.y + panel.height, style.panel)
+        font.drawString(title(type), panel.x + PANEL_PADDING, panel.y + 8, style.textPrimary, false)
+        val bounds = zoneBounds(width, height)
+        Gui.drawRect(
+            bounds.x,
+            bounds.y,
+            bounds.x + bounds.width,
+            bounds.y + bounds.height,
+            if (hovered) style.buttonHover else style.panelInset,
+        )
+        if (hovered) {
+            Gui.drawRect(bounds.x, bounds.y + bounds.height - 1, bounds.x + bounds.width, bounds.y + bounds.height, style.accent)
         }
-
-        override fun updateScreen() {
-            parent.updateScreen()
-            hovered = isDropInside()
-            if (!overlayOpen) {
-                mc.displayGuiScreen(parent)
-            }
-        }
-
-        override fun drawScreen(mouseX: Int, mouseY: Int, partialTicks: Float) {
-            parent.drawScreen(-10_000, -10_000, partialTicks)
-            val style = ResourcifyStyle.palette("default")
-            Gui.drawRect(0, 0, width, height, OVERLAY_SCRIM)
-
-            val panel = panelBounds(width, height)
-            Gui.drawRect(panel.x, panel.y, panel.x + panel.width, panel.y + panel.height, style.panel)
-
-            fontRendererObj.drawString(title(type), panel.x + PANEL_PADDING, panel.y + 8, style.textPrimary, false)
-
-            val bounds = zoneBounds(width, height)
-            Gui.drawRect(
-                bounds.x,
-                bounds.y,
-                bounds.x + bounds.width,
-                bounds.y + bounds.height,
-                if (hovered) style.buttonHover else style.panelInset,
-            )
-            if (hovered) {
-                Gui.drawRect(bounds.x, bounds.y + bounds.height - 1, bounds.x + bounds.width, bounds.y + bounds.height, style.accent)
-            }
-            drawCenteredString(
-                fontRendererObj,
-                I18n.format("resourcify.drop.subtitle"),
-                width / 2,
-                bounds.y + (bounds.height - fontRendererObj.FONT_HEIGHT) / 2,
-                if (hovered) style.textPrimary else style.textSecondary,
-            )
-
-            super.drawScreen(mouseX, mouseY, partialTicks)
-        }
-
-        override fun keyTyped(typedChar: Char, keyCode: Int) {
-            if (keyCode == org.lwjgl.input.Keyboard.KEY_ESCAPE) {
-                dismiss()
-                return
-            }
-            super.keyTyped(typedChar, keyCode)
-        }
-
-        fun isDropInside(): Boolean {
-            val gui = WindowDropTarget.sdlToGuiCoords(sdlX, sdlY)
-            return isInside(zoneBounds(width, height), gui[0], gui[1])
-        }
+        screen.drawCenteredString(
+            font,
+            I18n.format("resourcify.drop.subtitle"),
+            width / 2,
+            bounds.y + (bounds.height - font.FONT_HEIGHT) / 2,
+            if (hovered) style.textPrimary else style.textSecondary,
+        )
     }
 }

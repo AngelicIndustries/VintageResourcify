@@ -62,6 +62,14 @@ class LocalIndex private constructor(private val folder: File) {
         val ignoredVersion: String? = null,
         val ignoredUpdates: List<IgnoredUpdate>? = null,
         val remoteFileId: String? = null,
+        val allowPrereleases: Boolean = false,
+        val backup: Backup? = null,
+        val versionLabel: String? = null,
+    )
+
+    data class Backup(
+        val id: String,
+        val previous: Entry,
     )
 
     private data class IndexFile(val entries: MutableList<Entry> = mutableListOf())
@@ -73,6 +81,7 @@ class LocalIndex private constructor(private val folder: File) {
      * Fast lookup for render paths. This must remain free of filesystem I/O:
      * pack and shader rows call it every frame.
      */
+    @Synchronized
     fun lookupByFileName(target: File): Entry? {
         val key = keyFor(target)
         return data.entries.firstOrNull { it.fileName == key }
@@ -117,8 +126,13 @@ class LocalIndex private constructor(private val folder: File) {
         version: IVersion? = null,
         updateTrack: String? = null,
         previous: Entry? = null,
+    ) = recordVerified(file, platform, projectId, version, updateTrack, previous, Utils.getSha1(file))
+
+    @Synchronized
+    internal fun recordVerified(
+        file: File, platform: String, projectId: String, version: IVersion?, updateTrack: String?,
+        previous: Entry?, sha: String?, label: String? = null,
     ) {
-        val sha = Utils.getSha1(file)
         val key = keyFor(file)
         data.entries.removeAll { it.fileName == key || (key != file.name && it.fileName == file.name) }
         data.entries.add(
@@ -133,6 +147,8 @@ class LocalIndex private constructor(private val folder: File) {
                 installedReleaseDate = version?.getReleaseDate() ?: previous?.installedReleaseDate,
                 ignoredVersion = null,
                 ignoredUpdates = previous?.ignoredUpdates,
+                allowPrereleases = previous?.allowPrereleases ?: false,
+                versionLabel = if (version == null) previous?.versionLabel else label,
                 remoteFileId = (version as? IdentifiedVersion)?.getFileId()?.takeIf { it.isNotBlank() }
                     ?: if (version == null) previous?.remoteFileId else null,
             )
@@ -179,6 +195,25 @@ class LocalIndex private constructor(private val folder: File) {
     }
 
     fun setUpdateTrack(file: File, track: String?) = setUpdateTrack(keyFor(file), track)
+
+    @Synchronized
+    fun setPrereleases(file: File, enabled: Boolean) {
+        replace(keyFor(file)) { it.copy(allowPrereleases = enabled) }
+    }
+
+    @Synchronized
+    fun commit(expected: Entry, replacement: Entry) {
+        require(expected.fileName == replacement.fileName)
+        val position = data.entries.indexOf(expected)
+        check(position >= 0)
+        data.entries[position] = replacement
+        try {
+            save(strict = true)
+        } catch (failure: Exception) {
+            data.entries[position] = expected
+            throw failure
+        }
+    }
 
     private fun replace(fileName: String, transform: (Entry) -> Entry) {
         val index = data.entries.indexOfFirst { it.fileName == fileName }
@@ -252,12 +287,19 @@ class LocalIndex private constructor(private val folder: File) {
         }
     }
 
-    private fun save() {
+    private fun save(strict: Boolean = false) {
         try {
             if (!folder.exists()) folder.mkdirs()
-            file.bufferedWriter().use { GSON.toJson(data, it) }
+            val stage = File.createTempFile(".index-", ".tmp", folder)
+            try {
+                stage.bufferedWriter().use { GSON.toJson(data, it) }
+                java.nio.file.Files.move(stage.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                stage.delete()
+            }
         } catch (e: Throwable) {
             VintageResourcify.LOG.warn("Could not write {}", file, e)
+            if (strict) throw e
         }
     }
 
@@ -272,8 +314,9 @@ class LocalIndex private constructor(private val folder: File) {
 
         /** Human-readable version retained inside the stable install signature. */
         fun installedVersionLabel(entry: Entry): String? {
+            entry.versionLabel?.let { return it }
             val parts = entry.installedVersion?.split('\u001F') ?: return null
-            if (parts.size < 6) return null
+            if (parts.size < 6) return entry.remoteFileId
             return parts[4].takeIf { it.isNotBlank() }
                 ?: parts[5].takeIf { it.isNotBlank() }
                 ?: parts[2].takeIf { it.isNotBlank() }

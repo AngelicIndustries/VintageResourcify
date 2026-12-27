@@ -453,7 +453,7 @@ object PackOverlayRenderer {
         }
         updateScratch.add(UpdateRegion(x, y, x + size, y + size, folder, file, type))
         if (hovered) {
-            pendingTooltipText = localize("resourcify.pack.update_now")
+            pendingTooltipText = localize(if (PackScreensAddition.needsReview(file)) "resourcify.pack.review" else "resourcify.pack.update_now")
             pendingTooltipX = mouseX
             pendingTooltipY = mouseY
         }

@@ -40,10 +40,8 @@ enum class DownloadResult {
 object DownloadManager {
     private val tempFolder = File("./resourcify-temp")
 
-    @get:Synchronized
     private val queuedDownloads = mutableMapOf<URL, QueuedDownload>()
 
-    @get:Synchronized
     private val downloadsInProgress = mutableMapOf<URL, DownloadData>()
 
     fun download(
@@ -62,16 +60,22 @@ object DownloadManager {
         return enqueue(file, target.checksum, target.url, false, null)
     }
 
+    @Synchronized
     private fun enqueue(
         file: File, checksum: DownloadChecksum?, url: URL,
         extract: Boolean, callback: (() -> Unit)?,
     ): CompletableFuture<DownloadResult> {
+        // Never replace an outstanding request and leave its caller waiting forever.
+        if (url in queuedDownloads || url in downloadsInProgress) {
+            return CompletableFuture.completedFuture(DownloadResult.FAILED)
+        }
         val result = CompletableFuture<DownloadResult>()
         queuedDownloads[url] = QueuedDownload(file, checksum, extract, callback, result)
         downloadNext()
         return result
     }
 
+    @Synchronized
     fun getProgress(url: URL): Float? {
         if (queuedDownloads.containsKey(url)) return 0f
         if (!downloadsInProgress.containsKey(url)) return null
@@ -80,6 +84,7 @@ object DownloadManager {
         return (downloadsInProgress[url]?.file?.length()?.toFloat() ?: 0f) / length
     }
 
+    @Synchronized
     fun cancelDownload(url: URL) {
         if (queuedDownloads.containsKey(url)) {
             queuedDownloads.remove(url)?.let {
@@ -98,26 +103,21 @@ object DownloadManager {
                 }
             }
         }
-        download.future?.cancel(true)
-        download.file.delete()
         download.result.complete(DownloadResult.CANCELLED)
         downloadNext()
     }
 
+    @Synchronized
     private fun downloadNext() {
         if (downloadsInProgress.size >= 2) return
         val url = queuedDownloads.keys.firstOrNull() ?: return
         val queuedDownload = queuedDownloads.remove(url) ?: return
         tempFolder.mkdirs()
-        var tempFile = File(tempFolder, queuedDownload.file.name + ".tmp")
-        var i = 0
-        while (tempFile.exists()) {
-            tempFile = File(tempFolder, queuedDownload.file.name + "-$i.tmp")
-            i++
-        }
+        val tempFile = File(tempFolder, java.util.UUID.randomUUID().toString() + ".tmp")
         val downloadData = DownloadData(tempFile, queuedDownload.cancelled, queuedDownload.result)
         downloadsInProgress[url] = downloadData
-        downloadData.future = runAsync {
+        runAsync {
+            checkNotCancelled(queuedDownload.cancelled)
             val con = url.setupConnection()
             downloadData.length = con.contentLength
             con.getEncodedInputStream().use { input ->
@@ -178,14 +178,16 @@ object DownloadManager {
                     }
                 }
             } else {
-                checkNotCancelled(queuedDownload.cancelled)
-                Files.move(tempFile.toPath(), queuedDownload.file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                synchronized(this) {
+                    checkNotCancelled(queuedDownload.cancelled)
+                    Files.move(tempFile.toPath(), queuedDownload.file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
             }
             tempFile.delete()
             queuedDownload.callback?.let { it() }
         }.whenComplete { _, throwable ->
             downloadData.stream = null
-            downloadsInProgress.remove(url)
+            synchronized(this) { downloadsInProgress.remove(url, downloadData) }
             if (queuedDownload.cancelled.get() || throwable is CancellationException) {
                 tempFile.delete()
                 queuedDownload.result.complete(DownloadResult.CANCELLED)
@@ -229,7 +231,6 @@ private data class DownloadData(
     val file: File,
     val cancelled: AtomicBoolean,
     val result: CompletableFuture<DownloadResult>,
-    var future: CompletableFuture<Void>? = null,
-    var length: Int? = null,
+    @Volatile var length: Int? = null,
     @Volatile var stream: InputStream? = null,
 )

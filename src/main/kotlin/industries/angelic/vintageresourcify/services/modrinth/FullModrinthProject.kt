@@ -121,7 +121,7 @@ data class FullModrinthProject(
     }
 
     override fun getVersions(): CompletableFuture<List<IVersion>> {
-        return (versionsRequest ?: supplyAsync {
+        return (versionsRequest?.takeUnless { it.isCompletedExceptionally } ?: supplyAsync {
             URL("${service().apiUrl}/project/$slug/version").getJson<List<ModrinthVersion>>()
                 ?.onEach { it.bindService(service()) }
                 ?.filter { it.hasFile() }

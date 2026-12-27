@@ -22,12 +22,13 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
+import industries.angelic.vintageresourcify.gui.pack.PackListRefresh;
 import industries.angelic.vintageresourcify.gui.pack.PackOverlayRenderer;
 import industries.angelic.vintageresourcify.gui.pack.PackScreensAddition;
 import industries.angelic.vintageresourcify.services.ProjectType;
 
 @Mixin(GuiScreenResourcePacks.class)
-public class MixinGuiScreenResourcePacks extends GuiScreen {
+public class MixinGuiScreenResourcePacks extends GuiScreen implements PackListRefresh {
 
     private static final int DONE_BUTTON_ID = 1;
     private static final int CANCEL_BUTTON_ID = -33701;
@@ -78,6 +79,12 @@ public class MixinGuiScreenResourcePacks extends GuiScreen {
         // removed outside the game.
         ResourcePackRepository repository = this.mc.getResourcePackRepository();
         repository.updateRepositoryEntriesAll();
+        resourcifyRefreshList();
+    }
+
+    @Override
+    public void resourcifyRefreshList() {
+        ResourcePackRepository repository = this.mc.getResourcePackRepository();
         Set<String> selectedNames = new HashSet<>();
         for (ResourcePackListEntry listEntry : this.field_146969_h) {
             if (listEntry instanceof ResourcePackListEntryFound) {

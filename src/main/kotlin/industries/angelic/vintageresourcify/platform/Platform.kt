@@ -20,9 +20,12 @@ package industries.angelic.vintageresourcify.platform
 import industries.angelic.vintageresourcify.VintageResourcify
 import industries.angelic.vintageresourcify.mixins.early.minecraft.AbstractResourcePackAccessor
 import industries.angelic.vintageresourcify.mixins.early.minecraft.ResourcePackEntryAccessor
+import industries.angelic.vintageresourcify.util.PackHostCompat
+import industries.angelic.vintageresourcify.util.PackReplacement
+import industries.angelic.vintageresourcify.util.ShaderGuiHelper
+import java.io.File
 import net.minecraft.client.Minecraft
 import net.minecraft.client.resources.AbstractResourcePack
-import java.io.File
 
 object Platform {
 
@@ -81,29 +84,55 @@ object Platform {
         }
     }
 
-    fun replaceEnabledResourcePack(oldFile: File, newFile: File): Boolean {
+    /** Called once per batch, on the render thread. The host screen keeps its pending selection and scroll. */
+    fun applyReplacements(batch: List<PackReplacement>, shader: Boolean) {
         val mc = Minecraft.getMinecraft()
         val repo = mc.resourcePackRepository
-        val previous = repo.repositoryEntries.toList()
-        repo.updateRepositoryEntriesAll()
-        val targetEntry = repo.repositoryEntriesAll.firstOrNull { entry ->
-            val pack = entry.resourcePack as? AbstractResourcePack ?: return@firstOrNull false
-            sameFile((pack as AbstractResourcePackAccessor).resourcePackFile, newFile)
-        } ?: return false
-        val selected = previous.map { entry ->
-            val pack = entry.resourcePack as? AbstractResourcePack ?: return@map entry
-            if (sameFile((pack as AbstractResourcePackAccessor).resourcePackFile, oldFile)) targetEntry else entry
-        }.distinct().toMutableList()
-        if (!selected.contains(targetEntry)) {
-            selected.add(targetEntry)
+        val selected = repo.repositoryEntries.toList()
+        val savedNames = mc.gameSettings.resourcePacks.toList()
+        val files = batch.map { it.file.canonicalFile }.toSet()
+        val activeShader = if (shader) files.firstOrNull { ShaderGuiHelper.isShaderPackEnabled(it) } else null
+        val affected = repo.repositoryEntriesAll.filter { entry ->
+            val pack = entry.resourcePack as? AbstractResourcePack ?: return@filter false
+            (pack as AbstractResourcePackAccessor).resourcePackFile.canonicalFile in files
         }
-        repo.func_148527_a(selected)
-        mc.gameSettings.resourcePacks.clear()
-        repo.repositoryEntries.forEach { mc.gameSettings.resourcePacks.add(it.resourcePackName) }
-        mc.gameSettings.saveOptions()
-        reloadResourcePack(newFile)
-        reloadResources()
-        return true
+
+        fun refresh() {
+            if (shader) {
+                if (activeShader != null) check(ShaderGuiHelper.enableShaderPack(activeShader))
+                return
+            }
+            affected.forEach {
+                it.updateResourcePack()
+                (it as ResourcePackEntryAccessor).setLocationTexturePackIcon(null)
+            }
+            if (!PackHostCompat.refreshCurrent()) repo.updateRepositoryEntriesAll()
+            if (selected.any { it in affected }) {
+                reloadResources()
+                // Minecraft silently deselects every pack if texture stitching fails.
+                check(repo.repositoryEntries == selected)
+            }
+        }
+
+        try {
+            affected.forEach { it.closeResourcePack() }
+            batch.forEach { it.publish() }
+            refresh()
+        } catch (failure: Throwable) {
+            affected.forEach { runCatching { it.closeResourcePack() } }
+            batch.asReversed().forEach { replacement ->
+                runCatching { replacement.rollback() }.onFailure { failure.addSuppressed(it) }
+            }
+            if (!shader && repo.repositoryEntries != selected) {
+                repo.func_148527_a(selected)
+                mc.gameSettings.resourcePacks.clear()
+                mc.gameSettings.resourcePacks.addAll(savedNames)
+                mc.gameSettings.saveOptions()
+            }
+            runCatching { refresh() }.onFailure { failure.addSuppressed(it) }
+            throw failure
+        }
+        batch.forEach { it.finish() }
     }
 
     fun enableResourcePack(file: File): Boolean {

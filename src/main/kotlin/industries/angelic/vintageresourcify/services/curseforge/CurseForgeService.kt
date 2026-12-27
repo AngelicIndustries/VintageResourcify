@@ -88,7 +88,7 @@ open class CurseForgeApiService(
                     actualCategories.add("5193") // Add data pack category
                 }
                 addParameter("categoryIds", "[${actualCategories.joinToString(",")}]")
-                addParameter("gameVersions", "[${minecraftVersions.joinToString(",") { "\"$it\"" }}]")
+                if (minecraftVersions.isNotEmpty()) addParameter("gameVersions", "[${minecraftVersions.joinToString(",") { "\"$it\"" }}]")
             }.build().toURL().getJson<CurseForgeSearchData>(headers = requestHeaders())?.also { result ->
                 result.projects.forEach { it.bindService(this) }
                 // Filter data packs out of resource packs
@@ -219,12 +219,13 @@ open class CurseForgeApiService(
                             // We only care about the most recent match
                             .addParameter("pageSize", "1")
                         if (mcVersion != null) builder.addParameter("gameVersion", mcVersion)
-                        builder.build().toURL()
+                        val versions = builder.build().toURL()
                             .getJson<CurseForgeProject.Versions>(headers = requestHeaders())
-                            ?.data?.onEach { it.bindService(this) }
-                            ?.sortedByDescending {
+                            ?: error("Failed to fetch project files")
+                        versions.data.onEach { it.bindService(this) }
+                            .sortedByDescending {
                                 Instant.from(DateTimeFormatter.ISO_INSTANT.parse(it.getReleaseDate()))
-                            }?.firstOrNull {
+                            }.firstOrNull {
                                 Instant.from(DateTimeFormatter.ISO_INSTANT.parse(it.getReleaseDate())).isAfter(installedDate)
                             }
                     }

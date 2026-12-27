@@ -63,7 +63,6 @@ open class ModrinthApiService(
             append(
                 when (type) {
                     ProjectType.DATA_PACK -> "[\"project_type:datapack\"]"
-                    ProjectType.IRIS_SHADER -> "[\"project_type:shader\"],[\"categories=iris\"]"
                     ProjectType.OPTIFINE_SHADER -> "[\"project_type:shader\"],[\"categories=optifine\"]"
                     else -> "[\"project_type:${type.getProjectType()}\"]"
                 }
@@ -205,7 +204,7 @@ open class ModrinthApiService(
                     .getJson<List<ModrinthVersion>>()
                     ?.onEach { it.bindService(this) }
                     ?.filter { it.hasFile() && loader in it.getLoaders() }
-                    ?: emptyList()
+                    ?: error("Failed to fetch project versions")
             }
             val currentDate = runCatching { Instant.parse(current.getReleaseDate()) }.getOrNull()
             val candidate = versions.maxByOrNull {
