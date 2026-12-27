@@ -464,7 +464,7 @@ object PackScreensAddition {
         startUpdateCheck(type, folder, openPanel = false)
     }
 
-    private fun openBrowser(type: ProjectType, folder: File, screen: GuiScreen) {
+    fun openBrowser(type: ProjectType, folder: File, screen: GuiScreen) {
         updatePanelOpen = false
         val grandparent: GuiScreen? = when {
             PackHostCompat.isScreen(screen) -> screen
