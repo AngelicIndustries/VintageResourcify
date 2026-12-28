@@ -47,7 +47,7 @@ object Platform {
         repo.updateRepositoryEntriesAll()
         for (entry in repo.repositoryEntriesAll) {
             val pack = entry.resourcePack as? AbstractResourcePack ?: continue
-            if ((pack as AbstractResourcePackAccessor).resourcePackFile == file) {
+            if (sameFile((pack as AbstractResourcePackAccessor).resourcePackFile, file)) {
                 entry.closeResourcePack()
             }
         }
@@ -61,7 +61,7 @@ object Platform {
         repo.updateRepositoryEntriesAll()
         for (entry in repo.repositoryEntriesAll) {
             val pack = entry.resourcePack as? AbstractResourcePack ?: continue
-            if ((pack as AbstractResourcePackAccessor).resourcePackFile == file) {
+            if (sameFile((pack as AbstractResourcePackAccessor).resourcePackFile, file)) {
                 try {
                     entry.updateResourcePack()
                     // Null the cached ResourceLocation so bindTexturePackIcon
@@ -141,7 +141,7 @@ object Platform {
         repo.updateRepositoryEntriesAll()
         val targetEntry = repo.repositoryEntriesAll.firstOrNull { entry ->
             val pack = entry.resourcePack as? AbstractResourcePack ?: return@firstOrNull false
-            (pack as AbstractResourcePackAccessor).resourcePackFile == file
+            sameFile((pack as AbstractResourcePackAccessor).resourcePackFile, file)
         } ?: return false
         val selected = repo.repositoryEntries.toMutableList()
         if (!selected.contains(targetEntry)) {

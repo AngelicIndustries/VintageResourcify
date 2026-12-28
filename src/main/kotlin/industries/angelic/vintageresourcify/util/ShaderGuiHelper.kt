@@ -52,13 +52,20 @@ object ShaderGuiHelper {
         }
     }
 
-    fun reloadAfterDelete(file: File): Boolean = when (selectHost()) {
-        Host.SWANSONG -> SwanSongHelper.reload()
-        Host.IRIS -> IrisHelper.reloadAfterDelete(file)
+    fun reloadAfterDelete(wasEnabled: Boolean): Boolean = when (selectHost()) {
+        Host.SWANSONG -> SwanSongHelper.reloadAfterDelete(wasEnabled)
+        Host.IRIS -> IrisHelper.reloadAfterDelete(wasEnabled)
         null -> false
     }
 
+    /** Both hosts select by filename. Only the pack resolved by the host can be enabled. */
+    fun canSelect(file: File): Boolean {
+        val resolved = PackHostCompat.shader(getShaderpacksFolder(), file.name) ?: return false
+        return runCatching { resolved.canonicalFile == file.canonicalFile }.getOrDefault(false)
+    }
+
     fun enableShaderPack(file: File): Boolean {
+        if (!canSelect(file)) return false
         return when (selectHost()) {
             Host.SWANSONG -> SwanSongHelper.enableShaderPack(file)
             Host.IRIS -> IrisHelper.enableShaderPack(file)
@@ -67,11 +74,12 @@ object ShaderGuiHelper {
     }
 
     fun isShaderPackEnabled(file: File): Boolean {
-        return when (selectHost()) {
+        val selected = when (selectHost()) {
             Host.SWANSONG -> SwanSongHelper.isShaderPackEnabled(file)
             Host.IRIS -> IrisHelper.isShaderPackEnabled(file)
             null -> false
         }
+        return selected && canSelect(file)
     }
 
     fun getShaderpacksFolder(screen: GuiScreen? = null): File {

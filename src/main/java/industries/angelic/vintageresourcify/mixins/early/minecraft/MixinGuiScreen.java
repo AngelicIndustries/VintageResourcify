@@ -34,12 +34,7 @@ public class MixinGuiScreen {
         GuiScreen self = (GuiScreen) (Object) this;
         if (this.resourcify$isShaderPreviewActive() || !ShaderGuiHelper.INSTANCE.isShaderPackScreen(self)) return;
 
-        GuiScreen shaderParent = ShaderGuiHelper.INSTANCE.getShaderScreenParent(self);
-        boolean deleted = PackOverlayRenderer.INSTANCE.handleDeleteClick(mouseX, mouseY, mouseButton, () -> {
-            ShaderGuiHelper.INSTANCE.openShaderPackScreen(shaderParent);
-            return kotlin.Unit.INSTANCE;
-        });
-        if (deleted) {
+        if (PackOverlayRenderer.INSTANCE.handleDeleteClick(mouseX, mouseY, mouseButton, self)) {
             ci.cancel();
             return;
         }

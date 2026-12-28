@@ -28,10 +28,9 @@ import java.net.URLConnection
 import java.net.URLEncoder
 import java.security.KeyStore
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ConcurrentHashMap
-import java.util.zip.DeflaterInputStream
+import java.util.zip.InflaterInputStream
 import java.util.zip.GZIPInputStream
-import javax.imageio.ImageIO
+import com.google.common.io.ByteStreams
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
@@ -39,8 +38,8 @@ import javax.net.ssl.TrustManagerFactory
 
 object NetworkUtil {
     private const val MAX_CACHE_SIZE = 100_000_000
-    private val cache = ConcurrentHashMap<URL, CacheObject>()
-    private val currentlyFetching = ConcurrentHashMap<URL, CompletableFuture<ByteArray?>>()
+    private const val MAX_IMAGE_BYTES = 24 * 1024 * 1024
+    private val cache = ResponseCache(MAX_CACHE_SIZE)
 
     private var sslContext: SSLContext? = null
 
@@ -76,83 +75,42 @@ object NetworkUtil {
     }
 
     fun getOrFetch(url: URL, attempts: Int = 1, headers: Map<String, String> = emptyMap()): ByteArray? {
-        return cache[url]?.getBytes() ?: currentlyFetching[url]?.get() ?: startFetch(url, attempts, headers).get()
+        return getOrFetchAsync(url, attempts, headers).get()
     }
 
     fun getOrFetchAsync(
         url: URL, attempts: Int = 1,
         headers: Map<String, String> = emptyMap()
     ): CompletableFuture<ByteArray?> {
-        return cache[url]?.getBytes()?.let {
-            supplyAsync { it }
-        } ?: currentlyFetching[url] ?: startFetch(url, attempts, headers)
+        // URL.hashCode can synchronously resolve a hostname on the GUI thread.
+        return cache.get(url.toExternalForm()) { fetch(url, attempts, headers) }
     }
 
-    private fun startFetch(
-        url: URL, attempts: Int,
-        headers: Map<String, String> = emptyMap()
-    ): CompletableFuture<ByteArray?> {
-        return supplyAsync {
-            for (i in 0 until attempts) {
-                try {
-                    val result = url.setupConnection().apply {
-                        headers.forEach { (key, value) -> this.setRequestProperty(key, value) }
-                    }.getEncodedInputStream()?.use { it.readBytes() }?.let {
-                        cache[url] = CacheObject(url, it)
-                        it
-                    }
-                    if (result != null) {
-                        return@supplyAsync result
-                    }
-                } catch (_: Exception) {
-                }
-                // Wait a bit before trying again
-                Thread.sleep(250)
-            }
-            return@supplyAsync null
-        }.apply {
-            currentlyFetching[url] = this
-        }.whenComplete { _, _ ->
-            currentlyFetching.remove(url)
-            pruneCache()
-        }
+    internal fun imageBytes(url: URL, attempts: Int, useCache: Boolean): ByteArray? {
+        fun load() = fetch(url, attempts, emptyMap(), MAX_IMAGE_BYTES)
+        if (!useCache) return load()
+        return cache.get("image:" + url.toExternalForm(), ::load).get()
     }
 
-    private fun pruneCache() {
-        var cacheSize = cache.values.sumOf { it.size }
-        if (cacheSize <= MAX_CACHE_SIZE) return
-        val sorted = cache.values.sortedBy { it.lastAccess }
-        var i = 0
-        while (cacheSize > MAX_CACHE_SIZE) {
-            val element = sorted[i]
-            cache.remove(element.url)
-            cacheSize -= element.size
-            i++
-        }
-    }
-
-    private data class CacheObject(
-        val url: URL,
-        private val bytes: ByteArray,
-        var lastAccess: Long = System.currentTimeMillis()
-    ) {
-        val size = bytes.size
-        fun getBytes(): ByteArray {
-            lastAccess = System.currentTimeMillis()
-            return bytes
-        }
-    }
-
-    fun clearCache() {
-        for ((url, future) in currentlyFetching) {
+    private fun fetch(
+        url: URL, attempts: Int, headers: Map<String, String>, limit: Int? = null,
+    ): ByteArray? {
+        for (i in 0 until attempts) {
             try {
-                future.cancel(true)
+                url.setupConnection().apply {
+                    headers.forEach { (key, value) -> setRequestProperty(key, value) }
+                }.getEncodedInputStream()?.use { input ->
+                    if (limit == null) return input.readBytes()
+                    return ByteStreams.limit(input, limit + 1L).readBytes().takeIf { it.size <= limit }
+                }
             } catch (_: Exception) {
             }
-            currentlyFetching.remove(url)
+            if (i + 1 < attempts) Thread.sleep(250)
         }
-        cache.clear()
+        return null
     }
+
+    fun clearCache() = cache.clear()
 }
 
 fun URL.setupConnection(): HttpsURLConnection = NetworkUtil.setupConnection(this)
@@ -162,7 +120,7 @@ fun URLConnection.getEncodedInputStream(): InputStream? {
         val inputStream = this.inputStream
         when (this.contentEncoding) {
             "gzip" -> GZIPInputStream(inputStream)
-            "deflate" -> DeflaterInputStream(inputStream)
+            "deflate" -> InflaterInputStream(inputStream)
             else -> inputStream
         }
     } catch (e: Exception) {
@@ -231,23 +189,7 @@ fun URL.getImage(
     attempts: Int = 1
 ): BufferedImage? {
     val url = ImageURLUtils.getTransformedImageUrl(this.toURI(), width, height, fit).toURL()
-    if (useCache) return NetworkUtil.getOrFetch(url, attempts)?.inputStream()?.use {
-        ImageIO.read(it)
-    }
-    for (i in 0 until attempts) {
-        try {
-            val result = url.getEncodedInputStream()?.use { ImageIO.read(it) }
-            if (result != null) {
-                return result
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-        // Wait a bit before trying again
-        Thread.sleep(250)
-    }
-    return null
-
+    return NetworkUtil.imageBytes(url, attempts, useCache)?.inputStream()?.use { decodeImage(it, ImageSize.GALLERY) }
 }
 
 fun URL.getImageAsync(
@@ -256,13 +198,7 @@ fun URL.getImageAsync(
     height: Float? = null,
     fit: ImageURLUtils.Fit = ImageURLUtils.Fit.INSIDE,
     attempts: Int = 1
-): CompletableFuture<BufferedImage> {
-    val url = ImageURLUtils.getTransformedImageUrl(this.toURI(), width, height, fit).toURL()
-    return if (useCache) NetworkUtil.getOrFetchAsync(url, attempts)
-        .thenApply { bytes ->
-            bytes?.inputStream()?.use { ImageIO.read(it) }
-        } else supplyAsync { this.getImage(false, width, height, fit, attempts)!! }
-}
+): CompletableFuture<BufferedImage?> = loadImage(ImageSize.GALLERY, useCache, width, height, fit, attempts)
 
 inline fun <reified S> URL.postAndGetString(
     data: S, attempts: Int = 3,

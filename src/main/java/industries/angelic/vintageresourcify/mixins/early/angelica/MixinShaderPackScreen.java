@@ -1,10 +1,17 @@
 package industries.angelic.vintageresourcify.mixins.early.angelica;
 
+import java.util.Objects;
+
+import net.coderbot.iris.Iris;
+import net.coderbot.iris.gui.NavigationController;
+import net.coderbot.iris.gui.element.ShaderPackSelectionList;
+import net.coderbot.iris.gui.element.shaderselection.ShaderPackEntry;
 import net.coderbot.iris.gui.screen.ShaderPackScreen;
 import net.minecraft.client.gui.GuiScreen;
 
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
@@ -25,6 +32,69 @@ public class MixinShaderPackScreen extends GuiScreen implements ShaderPackPrevie
 
     @Shadow(remap = false)
     private boolean guiHidden;
+
+    @Shadow(remap = false)
+    private ShaderPackSelectionList shaderPackList;
+
+    @Shadow(remap = false)
+    private NavigationController navigation;
+
+    @Unique
+    private ShaderPackSelectionList resourcify$previousList;
+
+    @Unique
+    private String resourcify$appliedName;
+
+    @Unique
+    private Boolean resourcify$appliedEnabled;
+
+    @Inject(method = "onGuiClosed", at = @At("HEAD"))
+    private void resourcify$rememberApplied(CallbackInfo ci) {
+        this.resourcify$appliedName = Iris.getIrisConfig()
+            .getShaderPackName()
+            .orElse(null);
+        this.resourcify$appliedEnabled = Iris.getIrisConfig()
+            .areShadersEnabled();
+    }
+
+    @Inject(method = "initGui", at = @At("HEAD"))
+    private void resourcify$saveList(CallbackInfo ci) {
+        this.resourcify$previousList = this.shaderPackList;
+        // A browser action can switch shaders while this screen is closed. Don't reuse the old settings tree.
+        if (this.resourcify$appliedEnabled != null && (this.resourcify$appliedEnabled != Iris.getIrisConfig()
+            .areShadersEnabled()
+            || !Objects.equals(
+                this.resourcify$appliedName,
+                Iris.getIrisConfig()
+                    .getShaderPackName()
+                    .orElse(null)))) {
+            this.navigation = null;
+        } else {
+            this.resourcify$appliedEnabled = null;
+        }
+    }
+
+    @Inject(method = "initGui", at = @At("TAIL"))
+    private void resourcify$restoreList(CallbackInfo ci) {
+        ShaderPackSelectionList previous = this.resourcify$previousList;
+        this.resourcify$previousList = null;
+        if (previous == null) return;
+        this.shaderPackList.scrollBy(previous.getAmountScrolled() - this.shaderPackList.getAmountScrolled());
+        if (this.resourcify$appliedEnabled != null) {
+            this.resourcify$appliedEnabled = null;
+            ((ShaderPackScreen) (Object) this).refreshForChangedPack();
+            if (this.shaderPackList.getApplied() != null) return;
+        }
+        ShaderPackEntry selected = previous.getSelected();
+        if (selected == null) return;
+        this.shaderPackList.select(selected.getPackName());
+        ShaderPackEntry restored = this.shaderPackList.getSelected();
+        if (restored != null && selected.getPackName()
+            .equals(restored.getPackName())) {
+            this.shaderPackList.getTopButtonRow()
+                .setShadersEnabled(previous.getTopButtonRow().shadersEnabled);
+        }
+    }
 
     @Override
     public boolean resourcify$isPreviewActive() {
@@ -63,14 +133,7 @@ public class MixinShaderPackScreen extends GuiScreen implements ShaderPackPrevie
     private void resourcify$clickAddOrDelete(int mouseX, int mouseY, int mouseButton, CallbackInfo ci) {
         if (this.guiHidden) return;
         GuiScreen self = (GuiScreen) (Object) this;
-        GuiScreen shaderParent = IrisHelper.INSTANCE.getShaderScreenParent(self);
-        boolean deleted = PackOverlayRenderer.INSTANCE.handleDeleteClick(mouseX, mouseY, mouseButton, () -> {
-            // Re-open Iris's ShaderPackScreen so the deleted pack vanishes
-            // from the list and any "applied" highlight is recomputed.
-            IrisHelper.INSTANCE.openShaderPackScreen(shaderParent);
-            return kotlin.Unit.INSTANCE;
-        });
-        if (deleted) {
+        if (PackOverlayRenderer.INSTANCE.handleDeleteClick(mouseX, mouseY, mouseButton, self)) {
             ci.cancel();
             return;
         }

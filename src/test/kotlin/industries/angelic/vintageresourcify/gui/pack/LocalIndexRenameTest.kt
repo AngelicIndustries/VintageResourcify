@@ -52,6 +52,7 @@ class LocalIndexRenameTest {
         val nested = File(root, "folder/same.zip").apply { parentFile.mkdirs(); writeText("other") }
         val index = LocalIndex.forFolder(root)
         index.record(original, "modrinth", "root")
+        assertNull(index.lookupByFileName(nested))
         index.record(nested, "modrinth", "nested")
         assertEquals(2, index.listEntries().size)
         assertTrue(nested.delete())
@@ -81,5 +82,40 @@ class LocalIndexRenameTest {
         assertTrue(saved.contains("Folder/renamed.zip"))
         assertFalse(saved.contains("Folder/old.zip"))
         assertEquals("v2", index.lookupByFileName(next)?.ignoredVersion)
+    }
+
+    @Test fun identicalCopiesAreNotRenamesUntilThereIsOnlyOneUnclaimedMatch() {
+        val root = temporary.newFolder()
+        val first = File(root, "first.zip").apply { writeText("identical") }
+        val claimed = first.copyTo(File(root, "second.zip"))
+        val other = first.copyTo(File(root, "other.zip"))
+        val index = LocalIndex.forFolder(root)
+        index.record(first, "modrinth", "first")
+        index.record(claimed, "modrinth", "second")
+        assertNull(index.lookupByFile(other))
+        val moved = File(root, "Folder/first.zip").apply { parentFile.mkdir() }
+        Files.move(first.toPath(), moved.toPath())
+        val candidates = listOf(moved, other, claimed)
+        index.reconcileFiles(candidates)
+        assertNull(index.lookupByFileName(moved))
+        assertNull(index.lookupByFileName(other))
+        assertTrue(other.delete())
+        index.reconcileFiles(candidates + moved)
+        assertEquals("first", index.lookupByFileName(moved)?.projectId)
+        assertEquals("second", index.lookupByFileName(claimed)?.projectId)
+    }
+
+    @Test fun twoMissingIdenticalRecordsCannotBothMigrateToOneFile() {
+        val root = temporary.newFolder()
+        val index = LocalIndex.forFolder(root)
+        for (name in listOf("one.zip", "two.zip")) {
+            val file = File(root, name).apply { writeText("same") }
+            index.record(file, "example", name)
+            assertTrue(file.delete())
+        }
+        val candidate = File(root, "three.zip").apply { writeText("same") }
+        index.reconcileFiles(listOf(candidate))
+        assertNull(index.lookupByFileName(candidate))
+        assertNull(index.lookupByFile(candidate))
     }
 }

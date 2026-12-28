@@ -56,13 +56,15 @@ object SwanSongHelper {
         return cls.isInstance(screen)
     }
 
-    fun reload(): Boolean {
+    fun reload(): Boolean = reloadAfterDelete(false)
+
+    fun reloadAfterDelete(wasEnabled: Boolean): Boolean {
         val cls = shaderPackManagerClass ?: return false
         return try {
             cls.getDeclaredMethod("refreshShaderPackNames").invoke(null)
             val names = cls.getDeclaredMethod("getShaderPackNames").invoke(null) as? List<*> ?: emptyList<String>()
             val current = cls.getDeclaredMethod("getCurrentShaderPackName").invoke(null) as? String
-            if (current != null && !names.contains(current)) {
+            if (wasEnabled || current != null && !names.contains(current)) {
                 val disabled = cls.getDeclaredField("DISABLED_SHADER_PACK_NAME").get(null) as? String ?: "(disabled)"
                 cls.getDeclaredMethod("setShaderPackByName", String::class.java).invoke(null, disabled)
             }

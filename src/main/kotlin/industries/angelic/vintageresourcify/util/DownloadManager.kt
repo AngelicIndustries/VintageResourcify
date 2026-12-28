@@ -40,9 +40,10 @@ enum class DownloadResult {
 object DownloadManager {
     private val tempFolder = File("./resourcify-temp")
 
-    private val queuedDownloads = mutableMapOf<URL, QueuedDownload>()
+    // URL.hashCode/equals can resolve hostnames on the client thread.
+    private val queuedDownloads = mutableMapOf<String, QueuedDownload>()
 
-    private val downloadsInProgress = mutableMapOf<URL, DownloadData>()
+    private val downloadsInProgress = mutableMapOf<String, DownloadData>()
 
     fun download(
         file: File, sha512: String? = null, url: URL,
@@ -66,34 +67,45 @@ object DownloadManager {
         extract: Boolean, callback: (() -> Unit)?,
     ): CompletableFuture<DownloadResult> {
         // Never replace an outstanding request and leave its caller waiting forever.
-        if (url in queuedDownloads || url in downloadsInProgress) {
+        val key = url.toExternalForm()
+        if (key in queuedDownloads || key in downloadsInProgress) {
             return CompletableFuture.completedFuture(DownloadResult.FAILED)
         }
         val result = CompletableFuture<DownloadResult>()
-        queuedDownloads[url] = QueuedDownload(file, checksum, extract, callback, result)
+        queuedDownloads[key] = QueuedDownload(url, file, checksum, extract, callback, result)
         downloadNext()
         return result
     }
 
     @Synchronized
     fun getProgress(url: URL): Float? {
-        if (queuedDownloads.containsKey(url)) return 0f
-        if (!downloadsInProgress.containsKey(url)) return null
-        val length = downloadsInProgress[url]?.length ?: return 0f
+        val key = url.toExternalForm()
+        if (key in queuedDownloads) return 0f
+        val download = downloadsInProgress[key] ?: return null
+        val length = download.length ?: return 0f
         if (length <= 0) return 0f
-        return (downloadsInProgress[url]?.file?.length()?.toFloat() ?: 0f) / length
+        return download.file.length().toFloat() / length
+    }
+
+    /** A rejected duplicate or a late click must never cancel another caller's transfer. */
+    @Synchronized
+    fun cancelDownload(request: CompletableFuture<DownloadResult>) {
+        val key = downloadsInProgress.entries.firstOrNull { it.value.result === request }?.key
+            ?: queuedDownloads.entries.firstOrNull { it.value.result === request }?.key
+            ?: return
+        cancel(key)
     }
 
     @Synchronized
-    fun cancelDownload(url: URL) {
-        if (queuedDownloads.containsKey(url)) {
-            queuedDownloads.remove(url)?.let {
-                it.cancelled.set(true)
-                it.result.complete(DownloadResult.CANCELLED)
-            }
+    fun cancelDownload(url: URL) = cancel(url.toExternalForm())
+
+    private fun cancel(key: String) {
+        queuedDownloads.remove(key)?.let {
+            it.cancelled.set(true)
+            it.result.complete(DownloadResult.CANCELLED)
             return
         }
-        val download = downloadsInProgress.remove(url) ?: return
+        val download = downloadsInProgress.remove(key) ?: return
         download.cancelled.set(true)
         download.stream?.let { stream ->
             runAsync {
@@ -110,12 +122,13 @@ object DownloadManager {
     @Synchronized
     private fun downloadNext() {
         if (downloadsInProgress.size >= 2) return
-        val url = queuedDownloads.keys.firstOrNull() ?: return
-        val queuedDownload = queuedDownloads.remove(url) ?: return
+        val key = queuedDownloads.keys.firstOrNull() ?: return
+        val queuedDownload = queuedDownloads.remove(key) ?: return
+        val url = queuedDownload.url
         tempFolder.mkdirs()
         val tempFile = File(tempFolder, java.util.UUID.randomUUID().toString() + ".tmp")
         val downloadData = DownloadData(tempFile, queuedDownload.cancelled, queuedDownload.result)
-        downloadsInProgress[url] = downloadData
+        downloadsInProgress[key] = downloadData
         runAsync {
             checkNotCancelled(queuedDownload.cancelled)
             val con = url.setupConnection()
@@ -181,13 +194,15 @@ object DownloadManager {
                 synchronized(this) {
                     checkNotCancelled(queuedDownload.cancelled)
                     Files.move(tempFile.toPath(), queuedDownload.file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    // Once published, a late cancellation must not change success into CANCELLED.
+                    downloadsInProgress.remove(key, downloadData)
                 }
             }
             tempFile.delete()
             queuedDownload.callback?.let { it() }
         }.whenComplete { _, throwable ->
             downloadData.stream = null
-            synchronized(this) { downloadsInProgress.remove(url, downloadData) }
+            synchronized(this) { downloadsInProgress.remove(key, downloadData) }
             if (queuedDownload.cancelled.get() || throwable is CancellationException) {
                 tempFile.delete()
                 queuedDownload.result.complete(DownloadResult.CANCELLED)
@@ -219,6 +234,7 @@ object DownloadManager {
 }
 
 private data class QueuedDownload(
+    val url: URL,
     val file: File,
     val checksum: DownloadChecksum?,
     val extract: Boolean,

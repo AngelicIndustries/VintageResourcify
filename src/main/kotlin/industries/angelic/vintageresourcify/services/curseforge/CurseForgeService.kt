@@ -97,6 +97,7 @@ open class CurseForgeApiService(
             }
     }
 
+    @Synchronized
     override fun getMinecraftVersions(): CompletableFuture<Map<String, String>> {
         loadMinecraftVersions()
         return minecraftVersions?.thenApply {
@@ -105,12 +106,13 @@ open class CurseForgeApiService(
     }
 
     private fun loadMinecraftVersions() {
-        if (minecraftVersions != null && minecraftVersions?.isDone == true && minecraftVersions?.isCompletedExceptionally == false) return
+        if (minecraftVersions?.isCompletedExceptionally == false) return
         minecraftVersions = supplyAsync {
             fetchMinecraftVersions() ?: error("Failed to fetch Minecraft versions.")
         }
     }
 
+    @Synchronized
     override fun getCategories(type: ProjectType): CompletableFuture<Map<String, Map<String, String>>> {
         fetchCategories()
         return categories?.thenApply {
@@ -131,7 +133,7 @@ open class CurseForgeApiService(
     }
 
     private fun fetchCategories() {
-        if (categories != null && categories?.isDone == true && categories?.isCompletedExceptionally == false) return
+        if (categories?.isCompletedExceptionally == false) return
         categories = supplyAsync {
             URL("$apiUrl/categories?gameId=432")
                 .getJson<CurseForgeCategoryResponse>(

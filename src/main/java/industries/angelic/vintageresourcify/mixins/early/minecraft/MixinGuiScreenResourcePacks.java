@@ -1,12 +1,17 @@
 package industries.angelic.vintageresourcify.mixins.early.minecraft;
 
-import java.util.HashSet;
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiButton;
 import net.minecraft.client.gui.GuiOptionButton;
+import net.minecraft.client.gui.GuiResourcePackAvailable;
+import net.minecraft.client.gui.GuiResourcePackSelected;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.gui.GuiScreenResourcePacks;
 import net.minecraft.client.resources.I18n;
@@ -25,6 +30,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import industries.angelic.vintageresourcify.gui.pack.PackListRefresh;
 import industries.angelic.vintageresourcify.gui.pack.PackOverlayRenderer;
 import industries.angelic.vintageresourcify.gui.pack.PackScreensAddition;
+import industries.angelic.vintageresourcify.gui.pack.ResourcePackSelection;
 import industries.angelic.vintageresourcify.services.ProjectType;
 
 @Mixin(GuiScreenResourcePacks.class)
@@ -41,12 +47,48 @@ public class MixinGuiScreenResourcePacks extends GuiScreen implements PackListRe
     @Shadow
     private List<ResourcePackListEntry> field_146969_h;
 
+    @Shadow
+    private GuiResourcePackAvailable field_146970_i;
+
+    @Shadow
+    private GuiResourcePackSelected field_146967_r;
+
     @Unique
     private int resourcify$refreshTimer;
+
+    @Unique
+    private List<File> resourcify$applied;
+
+    @Unique
+    private List<File> resourcify$draft;
+
+    @Unique
+    private int resourcify$availableScroll;
+
+    @Unique
+    private int resourcify$selectedScroll;
+
+    // Vanilla rebuilds both lists on every resize and every return from a child GUI.
+    @Inject(method = "initGui", at = @At("HEAD"))
+    private void resourcify$saveLists(CallbackInfo ci) {
+        if (this.field_146967_r == null) return;
+        this.resourcify$draft = this.resourcify$selection();
+        this.resourcify$availableScroll = this.field_146970_i.getAmountScrolled();
+        this.resourcify$selectedScroll = this.field_146967_r.getAmountScrolled();
+    }
 
     @Inject(method = "initGui", at = @At("TAIL"))
     private void resourcify$addCancelButton(CallbackInfo ci) {
         this.resourcify$refreshTimer = 0;
+        if (this.resourcify$draft == null) {
+            this.resourcify$applied = this.resourcify$selection();
+        } else {
+            this.resourcify$restoreLists(this.resourcify$draft);
+            this.resourcify$draft = null;
+            this.field_146970_i.scrollBy(this.resourcify$availableScroll);
+            this.field_146967_r.scrollBy(this.resourcify$selectedScroll);
+        }
+
         int cancelX = this.width / 2 + 4;
         int doneX = cancelX + ACTION_BUTTON_WIDTH + ACTION_BUTTON_GAP;
 
@@ -74,31 +116,58 @@ public class MixinGuiScreenResourcePacks extends GuiScreen implements PackListRe
         if (++this.resourcify$refreshTimer < 100) return;
         this.resourcify$refreshTimer = 0;
 
-        // Rebuild only the available side. This preserves unsaved choices and
-        // ordering on the selected side while still noticing files added or
-        // removed outside the game.
-        ResourcePackRepository repository = this.mc.getResourcePackRepository();
-        repository.updateRepositoryEntriesAll();
+        this.mc.getResourcePackRepository()
+            .updateRepositoryEntriesAll();
         resourcifyRefreshList();
+    }
+
+    @Unique
+    private static File resourcify$file(ResourcePackRepository.Entry entry) {
+        File file = ((ResourcePackRepositoryEntryAccessor) (Object) entry).getResourcePackFile();
+        // Keep synthetic entries without a backing file distinct from absolute on-disk paths.
+        return file == null ? new File(entry.getResourcePackName()) : file.getAbsoluteFile();
+    }
+
+    @Unique
+    private List<File> resourcify$selection() {
+        List<File> selection = new ArrayList<>();
+        for (ResourcePackListEntry row : this.field_146969_h) {
+            if (row instanceof ResourcePackListEntryFound found) {
+                selection.add(resourcify$file(found.func_148318_i()));
+            }
+        }
+        return selection;
     }
 
     @Override
     public void resourcifyRefreshList() {
+        this.resourcify$restoreLists(this.resourcify$selection());
+    }
+
+    @Unique
+    private void resourcify$restoreLists(List<File> draft) {
         ResourcePackRepository repository = this.mc.getResourcePackRepository();
-        Set<String> selectedNames = new HashSet<>();
-        for (ResourcePackListEntry listEntry : this.field_146969_h) {
-            if (listEntry instanceof ResourcePackListEntryFound) {
-                selectedNames.add(
-                    ((ResourcePackListEntryFound) listEntry).func_148318_i()
-                        .getResourcePackName());
-            }
+        List<File> applied = new ArrayList<>();
+        for (ResourcePackRepository.Entry entry : repository.getRepositoryEntries()) {
+            applied.add(resourcify$file(entry));
         }
-        this.field_146966_g.clear();
+        Collections.reverse(applied);
+
+        Map<File, ResourcePackListEntry> rows = new LinkedHashMap<>();
         for (ResourcePackRepository.Entry entry : repository.getRepositoryEntriesAll()) {
-            if (!selectedNames.contains(entry.getResourcePackName())) {
-                this.field_146966_g.add(new ResourcePackListEntryFound((GuiScreenResourcePacks) (Object) this, entry));
-            }
+            rows.put(
+                resourcify$file(entry),
+                new ResourcePackListEntryFound((GuiScreenResourcePacks) (Object) this, entry));
         }
+        // Retain the built-in default row. Never carry an entry for a removed or replaced file through Done.
+        this.field_146969_h.removeIf(ResourcePackListEntryFound.class::isInstance);
+        int index = 0;
+        for (File file : ResourcePackSelection.reconcile(this.resourcify$applied, draft, applied, rows.keySet())) {
+            this.field_146969_h.add(index++, rows.remove(file));
+        }
+        this.resourcify$applied = applied;
+        this.field_146966_g.removeIf(ResourcePackListEntryFound.class::isInstance);
+        this.field_146966_g.addAll(rows.values());
     }
 
     @Inject(method = "actionPerformed", at = @At("HEAD"), cancellable = true)
@@ -141,16 +210,7 @@ public class MixinGuiScreenResourcePacks extends GuiScreen implements PackListRe
 
     @Inject(method = "mouseClicked", at = @At("HEAD"), cancellable = true)
     private void resourcify$clickAddOrDelete(int mouseX, int mouseY, int mouseButton, CallbackInfo ci) {
-        GuiScreen parent = ((PackScreenAccessor) (Object) this).getParentScreen();
-        boolean deleted = PackOverlayRenderer.INSTANCE.handleDeleteClick(mouseX, mouseY, mouseButton, () -> {
-            // Re-display a fresh resource-pack screen so the deleted entry
-            // disappears from the list immediately. Captured parent because
-            // the call may run after the deletion dialog replaces `this`.
-            Minecraft.getMinecraft()
-                .displayGuiScreen(new GuiScreenResourcePacks(parent));
-            return kotlin.Unit.INSTANCE;
-        });
-        if (deleted) {
+        if (PackOverlayRenderer.INSTANCE.handleDeleteClick(mouseX, mouseY, mouseButton, this)) {
             ci.cancel();
             return;
         }

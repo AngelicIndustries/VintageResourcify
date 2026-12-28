@@ -63,7 +63,7 @@ data class CurseForgeVersion(
     override fun getSha1(): String = hashes.firstOrNull { it.algo == 1 }?.value ?: ""
 
     override fun getChangeLog(): CompletableFuture<String> {
-        return changeLogRequest ?: supplyAsync {
+        return changeLogRequest?.takeUnless { it.isCompletedExceptionally } ?: supplyAsync {
             service().fetchChangelog(modId.toString(), id.toString()) ?: error("Failed to fetch changelog.")
         }.apply { changeLogRequest = this }
     }

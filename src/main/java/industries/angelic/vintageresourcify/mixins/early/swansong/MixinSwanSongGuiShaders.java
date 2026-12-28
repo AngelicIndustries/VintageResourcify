@@ -3,6 +3,8 @@ package industries.angelic.vintageresourcify.mixins.early.swansong;
 import net.minecraft.client.gui.GuiScreen;
 
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Constant;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -19,6 +21,22 @@ import industries.angelic.vintageresourcify.util.SwanSongHelper;
 
 @Mixin(GuiShaders.class)
 public class MixinSwanSongGuiShaders {
+
+    @Shadow(remap = false)
+    private GuiShaders.GuiSlotShaders slots;
+
+    @Unique
+    private int resourcify$scroll;
+
+    @Inject(method = "initGui", at = @At("HEAD"))
+    private void resourcify$saveScroll(CallbackInfo ci) {
+        this.resourcify$scroll = this.slots == null ? -1 : this.slots.getAmountScrolled();
+    }
+
+    @Inject(method = "initGui", at = @At("TAIL"))
+    private void resourcify$restoreScroll(CallbackInfo ci) {
+        if (this.resourcify$scroll >= 0) this.slots.scrollBy(this.resourcify$scroll - this.slots.getAmountScrolled());
+    }
 
     @ModifyConstant(method = "updateScreen", constant = @Constant(intValue = 20), require = 1)
     private int resourcify$refreshShaderPacksEveryFiveSeconds(int original) {

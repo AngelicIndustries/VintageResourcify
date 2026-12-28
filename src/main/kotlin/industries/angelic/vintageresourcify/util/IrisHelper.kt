@@ -72,8 +72,8 @@ object IrisHelper {
 
     fun enableShaderPack(file: File): Boolean = selectShaderPack(file.name)
 
-    fun reloadAfterDelete(file: File): Boolean =
-        if (isShaderPackEnabled(file)) selectShaderPack("") else reload()
+    fun reloadAfterDelete(wasEnabled: Boolean): Boolean =
+        if (wasEnabled) selectShaderPack("") else reload()
 
     private fun selectShaderPack(name: String): Boolean {
         val cls = irisClass ?: return false

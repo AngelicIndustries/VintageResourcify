@@ -45,7 +45,7 @@ data class PartialModrinthProject(
     private val downloads: Int = 0,
 ) : IProject {
     @Transient
-    private var projectRequest: CompletableFuture<FullModrinthProject?>? = null
+    private var projectRequest: CompletableFuture<FullModrinthProject>? = null
 
     @Transient
     private var membersRequest: CompletableFuture<List<Member>?>? = null
@@ -72,21 +72,22 @@ data class PartialModrinthProject(
     override fun getBannerUrl(): URL? = featuredGallery?.toURL() ?: gallery.firstOrNull()?.toURL()
     override fun getBannerColor(): Color? = color?.let { Color(it) }
     override fun getDescription(): CompletableFuture<String> =
-        fetchProject().thenApply { it?.getDescription()?.getNow(null) ?: error("Failed to fetch description.") }
+        fetchProject().thenApply { it.getDescription()?.getNow(null) ?: error("Failed to fetch description.") }
 
     override fun getBrowserUrl(): String = "${service().browserBaseUrl}/$projectType/$slug"
     override fun getCategories(): CompletableFuture<List<String>> =
         fetchProject().thenApply {
-            it?.getCategories()?.getNow(null) ?: error("Failed to fetch categories.")
+            it.getCategories()?.getNow(null) ?: error("Failed to fetch categories.")
         }
 
     override fun getExternalLinks(): CompletableFuture<Map<String, String>> = fetchProject().thenApply {
-        it?.getExternalLinks()?.getNow(null) ?: error("Failed to get external links")
+        it.getExternalLinks()?.getNow(null) ?: error("Failed to get external links")
     }
 
-    private fun fetchProject(): CompletableFuture<FullModrinthProject?> {
-        return projectRequest ?: supplyAsync {
+    private fun fetchProject(): CompletableFuture<FullModrinthProject> {
+        return projectRequest?.takeUnless { it.isCompletedExceptionally } ?: supplyAsync {
             URL("${service().apiUrl}/project/$slug").getJson<FullModrinthProject>()?.bindService(service())
+                ?: error("Failed to fetch project.")
         }.apply { projectRequest = this }
     }
 
@@ -97,7 +98,7 @@ data class PartialModrinthProject(
     override fun hasGallery(): Boolean = gallery.isNotEmpty()
 
     override fun getGalleryImages(): CompletableFuture<List<IGalleryImage>> = fetchProject().thenApply {
-        it?.getGalleryImages()?.getNow(null) ?: error("Failed to fetch gallery.")
+        it.getGalleryImages()?.getNow(null) ?: error("Failed to fetch gallery.")
     }
 
     override fun getVersions(): CompletableFuture<List<IVersion>> {

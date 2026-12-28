@@ -24,6 +24,9 @@ import industries.angelic.vintageresourcify.config.ConfiguredPlatforms
 import industries.angelic.vintageresourcify.services.ProjectType
 import industries.angelic.vintageresourcify.util.PackHostCompat
 import industries.angelic.vintageresourcify.util.ClientGuiTasks
+import industries.angelic.vintageresourcify.util.ImageSize
+import industries.angelic.vintageresourcify.util.decodeImage
+import industries.angelic.vintageresourcify.util.uploadStaticImage
 import industries.angelic.vintageresourcify.util.LocalIndex
 import industries.angelic.vintageresourcify.util.ResourcifySounds
 import industries.angelic.vintageresourcify.util.ShaderGuiHelper
@@ -31,15 +34,16 @@ import industries.angelic.vintageresourcify.util.localize
 import net.minecraft.client.Minecraft
 import industries.angelic.vintageresourcify.gui.ResourcifyStyle
 import net.minecraft.client.gui.Gui
+import net.minecraft.client.gui.GuiScreen
 import net.minecraft.client.renderer.OpenGlHelper
 import net.minecraft.client.renderer.Tessellator
 import net.minecraft.client.renderer.texture.DynamicTexture
+import net.minecraft.client.renderer.texture.TextureUtil
 import net.minecraft.util.ResourceLocation
 import org.lwjgl.opengl.GL11
 import java.awt.image.BufferedImage
 import java.io.File
 import java.util.zip.ZipFile
-import javax.imageio.ImageIO
 
 /**
  * Draws the small "source: <platform>" badge over a pack entry's icon area,
@@ -68,7 +72,7 @@ object PackOverlayRenderer {
 
     private data class PlatformTexture(val location: ResourceLocation, val width: Int, val height: Int)
     private data class PackTexture(
-        val location: ResourceLocation,
+        val textureId: Int,
         val width: Int,
         val height: Int,
         val lastModified: Long,
@@ -76,7 +80,8 @@ object PackOverlayRenderer {
     )
 
     private val textures = mutableMapOf<String, PlatformTexture>()
-    private val packTextures = mutableMapOf<String, PackTexture>()
+    private const val MAX_PACK_ICONS = 64
+    private val packTextures = LinkedHashMap<String, PackTexture>(16, 0.75f, true)
 
     private data class DeleteRegion(
         val x1: Int, val y1: Int, val x2: Int, val y2: Int,
@@ -155,7 +160,7 @@ object PackOverlayRenderer {
         val file = ConfiguredPlatforms.iconFile(platformId) ?: return null
         if (!file.isFile) return null
         return try {
-            val image = ImageIO.read(file) ?: return null
+            val image = file.inputStream().use { decodeImage(it, ImageSize.ICON) } ?: return null
             val texture = Minecraft.getMinecraft().textureManager.getDynamicTextureLocation(
                 "vresourcify_platform_$platformId",
                 DynamicTexture(image),
@@ -181,7 +186,7 @@ object PackOverlayRenderer {
             GL11.glEnable(GL11.GL_BLEND)
             OpenGlHelper.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA, GL11.GL_ONE, GL11.GL_ZERO)
             GL11.glColor4f(1f, 1f, 1f, 1f)
-            Minecraft.getMinecraft().textureManager.bindTexture(texture.location)
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, texture.textureId)
             Gui.func_152125_a(
                 x, y, 0f, 0f, texture.width, texture.height,
                 size, size, texture.width.toFloat(), texture.height.toFloat(),
@@ -203,8 +208,9 @@ object PackOverlayRenderer {
     private fun packTextureFor(file: File): PackTexture? {
         val canonical = safeCanonical(file)
         val key = canonical.path
-        val modified = canonical.lastModified()
-        val length = canonical.length()
+        val source = if (canonical.isDirectory) File(canonical, "pack.png") else canonical
+        val modified = source.lastModified()
+        val length = source.length()
         packTextures[key]?.let { cached ->
             if (!canonical.exists() || (cached.lastModified == modified && cached.length == length)) return cached
         }
@@ -213,19 +219,22 @@ object PackOverlayRenderer {
         } catch (_: Throwable) {
             null
         } ?: return null
-        val location = Minecraft.getMinecraft().textureManager.getDynamicTextureLocation(
-            "vresourcify_pack_${Integer.toHexString(key.hashCode())}",
-            DynamicTexture(image),
-        )
-        return PackTexture(location, image.width, image.height, modified, length).also { packTextures[key] = it }
+        val entry = PackTexture(uploadStaticImage(image), image.width, image.height, modified, length)
+        packTextures.put(key, entry)?.let { TextureUtil.deleteTexture(it.textureId) }
+        if (packTextures.size > MAX_PACK_ICONS) {
+            val oldest = packTextures.values.iterator()
+            TextureUtil.deleteTexture(oldest.next().textureId)
+            oldest.remove()
+        }
+        return entry
     }
 
     private fun loadPackImage(file: File): BufferedImage? = try {
         when {
-            file.isDirectory -> File(file, "pack.png").takeIf { it.isFile }?.let(ImageIO::read)
+            file.isDirectory -> File(file, "pack.png").takeIf { it.isFile }?.inputStream()?.use { decodeImage(it, ImageSize.ICON) }
             file.isFile -> ZipFile(file).use { zip ->
                 val entry = zip.getEntry("pack.png") ?: return@use null
-                zip.getInputStream(entry).use(ImageIO::read)
+                zip.getInputStream(entry).use { decodeImage(it, ImageSize.ICON) }
             }
             else -> null
         }
@@ -342,8 +351,12 @@ object PackOverlayRenderer {
         val pad = 3
         val screenW = mc.currentScreen?.width ?: return
         val screenH = mc.currentScreen?.height ?: return
-        val lines = text.lines().flatMap { fr.listFormattedStringToWidth(it, screenW - 12).map { part -> part.toString() } }
-            .take(((screenH - 10) / 10).coerceAtLeast(1))
+        val lines = text.lineSequence().flatMap { line ->
+            line.chunked(512).ifEmpty { listOf("") }.flatMap {
+                fr.listFormattedStringToWidth(it, (screenW - 12).coerceAtLeast(16)).map { part -> part.toString() }
+            }
+        }
+            .take(((screenH - 10) / 10).coerceAtLeast(1)).toList()
         val boxW = (lines.maxOfOrNull { fr.getStringWidth(it) } ?: 0) + pad * 2
         val boxH = lines.size * 10 + pad * 2
         // Prefer to the right of the cursor; flip to the left if that
@@ -461,7 +474,7 @@ object PackOverlayRenderer {
     }
 
     /** Consume overlay actions before the host can select the row underneath. */
-    fun handleDeleteClick(mouseX: Int, mouseY: Int, button: Int, refresh: () -> Unit): Boolean {
+    fun handleDeleteClick(mouseX: Int, mouseY: Int, button: Int, host: GuiScreen): Boolean {
         if (deleteReloadInProgress) return true
         if (PackScreensAddition.hasOpenPopup()) {
             return PackScreensAddition.onOpenPopupClick(mouseX, mouseY, button)
@@ -478,20 +491,18 @@ object PackOverlayRenderer {
             return true
         }
         val hit = deleteRegionAt(mouseX, mouseY) ?: return false
-        confirmDelete(hit.folder, hit.file, hit.displayName, refresh)
-        return true
-    }
-
-    fun confirmDelete(folder: File, file: File, displayName: String, refresh: () -> Unit) {
-        DeletePackPrompt().show(folder, file) { deleted ->
-            // Let ModularUI finish dispatching the confirmation before replacing the screen.
+        DeletePackPrompt().show(hit.folder, hit.file, ShaderGuiHelper.isShaderPackScreen(host)) { deleted ->
+            // Let ModularUI finish dispatching. Reuse the same host as Cancel so its draft and scroll survive.
+            val mc = Minecraft.getMinecraft()
+            val prompt = mc.currentScreen
             ClientGuiTasks.runNextClientTick {
-                refresh()
+                if (mc.currentScreen === prompt && prompt !== host) mc.displayGuiScreen(host)
                 if (!deleted) PackScreensAddition.showToast(
-                    "$displayName: " + localize("resourcify.pack.delete_failed"), durationMs = 5_000,
+                    "${hit.displayName}: " + localize("resourcify.pack.delete_failed"), durationMs = 5_000,
                 )
             }
         }
+        return true
     }
 
     fun isDeleteButtonAt(mouseX: Int, mouseY: Int): Boolean =
@@ -513,7 +524,7 @@ object PackOverlayRenderer {
         return hit.takeIf { canDeletePack(it.folder, it.file) }
     }
 
-    internal fun deleteConfirmed(folder: File, file: File, shader: Boolean? = null, refresh: (Boolean) -> Unit) {
+    internal fun deleteConfirmed(folder: File, file: File, shader: Boolean, refresh: (Boolean) -> Unit) {
         if (deleteReloadInProgress) return
         deleteReloadInProgress = true
         var deleted = false
@@ -528,16 +539,13 @@ object PackOverlayRenderer {
         }
     }
 
-    private fun performDelete(folder: File, file: File, shader: Boolean?): Boolean {
+    private fun performDelete(folder: File, file: File, isShaderFolder: Boolean): Boolean {
         try {
             if (!canDeletePack(folder, file)) {
                 VintageResourcify.LOG.warn("Refusing to delete non-pack file {} from {}", file, folder)
                 return false
             }
-            val isShaderFolder = shader ?: run {
-                val primary = runCatching { ShaderGuiHelper.getShaderpacksFolder() }.getOrNull()
-                primary != null && PackHostCompat.roots(ProjectType.IRIS_SHADER, primary).any { safeCanonical(it) == safeCanonical(folder) }
-            }
+            val activeShader = isShaderFolder && ShaderGuiHelper.isShaderPackEnabled(file)
             val target = safeCanonical(file)
             val name = if (isShaderFolder) null else PackHostCompat.stableName(file)
             // Release the ZIP handle before deleting. Leave the enabled list intact on failure.
@@ -558,7 +566,7 @@ object PackOverlayRenderer {
                 if (isShaderFolder) {
                     // Shader pack delete: ask the active shader GUI backend
                     // to rescan and drop the active pack if it was removed.
-                    ShaderGuiHelper.reloadAfterDelete(file)
+                    ShaderGuiHelper.reloadAfterDelete(activeShader)
                 } else {
                     val repo = mc.resourcePackRepository
                     val current = ArrayList(repo.repositoryEntries)

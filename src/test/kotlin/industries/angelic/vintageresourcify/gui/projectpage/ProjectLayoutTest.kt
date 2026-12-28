@@ -19,6 +19,7 @@ class ProjectLayoutTest {
                     }
                     assertTrue(dialogWidth <= width - 16 && dialogHeight <= height - 16)
                     assertTrue(notesHeight(true) >= 109)
+                    assertTrue(notesHeight(true, true) >= 85)
                     assertEquals(buttonTop - 6, notesTop + notesHeight(false))
                     assertEquals(notesHeight(false), notesHeight(true) + 24)
                 }

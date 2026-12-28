@@ -55,15 +55,15 @@ internal object MarkdownTable {
             else IntArray(columns + 1) { it * width / columns }
         val result = mutableListOf<IWidget>()
         rows.forEachIndexed { index, cells ->
-            if (stacked && index == 0) return@forEachIndexed
+            if (stacked && index == 0 && rows.size > 1) return@forEachIndexed
             val row = Row().width(width)
             val fill = if (index == 0) 0x55000000 else 0x20000000
             if (index % 2 == 0) row.background(Rectangle().color(fill or theme.rule))
             var bottom = 3
             cells.forEachIndexed { i, cell ->
                 val content = when {
-                    stacked -> headers[i] + Run("  ", "", null) + cell
                     index == 0 -> headers[i]
+                    stacked -> headers[i] + Run("  ", "", null) + cell
                     else -> cell
                 }
                 val col = if (stacked) 0 else i

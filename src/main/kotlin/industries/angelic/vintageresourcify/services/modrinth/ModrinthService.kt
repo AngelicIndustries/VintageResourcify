@@ -89,6 +89,7 @@ open class ModrinthApiService(
             append("]")
         }
 
+    @Synchronized
     override fun getMinecraftVersions(): CompletableFuture<Map<String, String>> {
         fetchMinecraftVersions()
         return minecraftVersions?.thenApply {
@@ -98,7 +99,7 @@ open class ModrinthApiService(
     }
 
     private fun fetchMinecraftVersions() {
-        if (minecraftVersions != null && minecraftVersions?.isDone == true && minecraftVersions?.isCompletedExceptionally == false) return
+        if (minecraftVersions?.isCompletedExceptionally == false) return
         minecraftVersions = supplyAsync {
             URL("$apiUrl/tag/game_version")
                 .getJson<List<ModrinthMinecraftVersion>>(useCache = false)
@@ -106,6 +107,7 @@ open class ModrinthApiService(
         }
     }
 
+    @Synchronized
     override fun getCategories(type: ProjectType): CompletableFuture<Map<String, Map<String, String>>> {
         fetchCategories()
         return categories?.thenApply {
@@ -124,7 +126,7 @@ open class ModrinthApiService(
             .localizeOrDefault(category.capitalizeAll())
 
     private fun fetchCategories() {
-        if (categories != null && categories?.isDone == true && categories?.isCompletedExceptionally == false) return
+        if (categories?.isCompletedExceptionally == false) return
         categories = supplyAsync {
             URL("$apiUrl/tag/category")
                 .getJson<List<ModrinthCategory>>(useCache = false)

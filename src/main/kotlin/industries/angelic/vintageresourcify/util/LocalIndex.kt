@@ -80,15 +80,13 @@ class LocalIndex private constructor(private val folder: File) {
     private var data: IndexFile = load()
 
     /**
-     * Fast lookup for render paths. This must remain free of filesystem I/O:
-     * pack and shader rows call it every frame.
+     * Match only the indexed path. A nested copy can share its basename with
+     * an unrelated root pack. Legacy moves are resolved by reconcileFiles.
      */
     @Synchronized
     fun lookupByFileName(target: File): Entry? {
         val key = keyFor(target)
         return data.entries.firstOrNull { it.fileName == key }
-            // Compatibility with indexes written before nested Folder Packs.
-            ?: data.entries.firstOrNull { it.fileName == target.name }
     }
 
     /**
@@ -102,9 +100,10 @@ class LocalIndex private constructor(private val folder: File) {
         // can still hold a list entry for a file that's been deleted
         // out-of-band (e.g. active pack just deleted by the user), and
         // calling getSha1 on it would produce a FileNotFoundException.
-        if (!target.exists() || !target.isFile || data.entries.none { it.sha1 != null }) return null
+        if (!target.isFile || listEntries().none { it.sha1 != null }) return null
         val sha = Utils.getSha1(target) ?: return null
-        return data.entries.firstOrNull { it.sha1 == sha }
+        // An extra copy of a live pack is not a rename.
+        return listEntries().singleOrNull { it.sha1 == sha && !File(folder, it.fileName).exists() }
     }
 
     @Synchronized
@@ -114,13 +113,14 @@ class LocalIndex private constructor(private val folder: File) {
     @Synchronized
     fun rename(old: File, new: File) {
         val entry = lookupByFileName(old) ?: return
-        val index = data.entries.indexOf(entry)
-        data.entries[index] = entry.copy(fileName = keyFor(new))
+        val key = keyFor(new)
+        if (entry.fileName == key) return
+        data.entries.removeAll { it.fileName == key }
+        data.entries[data.entries.indexOf(entry)] = entry.copy(fileName = key)
         save()
     }
 
     /** Insert or replace the entry for [file]. Persists synchronously. */
-    @Synchronized
     fun record(
         file: File,
         platform: String,
@@ -136,7 +136,7 @@ class LocalIndex private constructor(private val folder: File) {
         previous: Entry?, sha: String?, label: String? = null,
     ) {
         val key = keyFor(file)
-        forgetFile(file, key)
+        data.entries.removeAll { it.fileName == key }
         data.entries.add(
             Entry(
                 fileName = key,
@@ -235,16 +235,7 @@ class LocalIndex private constructor(private val folder: File) {
         if (changed) save()
     }
 
-    @Synchronized
-    fun remove(target: File) {
-        if (forgetFile(target, keyFor(target))) save()
-    }
-
-    private fun forgetFile(target: File, key: String): Boolean {
-        // A legacy bare name can belong to a nested ZIP, but a real root copy owns its own record.
-        val legacy = key != target.name && !File(folder, target.name).exists()
-        return data.entries.removeAll { it.fileName == key || (legacy && it.fileName == target.name) }
-    }
+    fun remove(target: File) = remove(keyFor(target))
 
     /**
      * Drop entries whose file no longer exists. Returns the number of stale
@@ -260,24 +251,31 @@ class LocalIndex private constructor(private val folder: File) {
     }
 
     /** Migrates legacy filename-only records after a managed pack is moved into a Folder Pack. */
-    @Synchronized
     fun reconcileFiles(candidates: Collection<File>) {
-        val missing = data.entries.filter { !File(folder, it.fileName).exists() && it.sha1 != null }
+        val snapshot = listEntries()
+        val missing = snapshot.filter { it.sha1 != null && !File(folder, it.fileName).exists() }
         if (missing.isEmpty()) return
-        val candidateHashes = candidates.asSequence()
+        val claimed = snapshot.mapTo(hashSetOf()) { it.fileName }
+        // Hash outside the index lock. Never steal an existing record or pick
+        // between identical copies whose update preferences may differ.
+        val matches = candidates.asSequence()
             .filter { it.isFile }
-            .mapNotNull { candidate -> Utils.getSha1(candidate)?.let { it to candidate } }
-            .toMap()
-        var changed = false
-        missing.forEach { old ->
-            val match = candidateHashes[old.sha1] ?: return@forEach
-            val index = data.entries.indexOf(old)
-            if (index >= 0) {
-                data.entries[index] = old.copy(fileName = keyFor(match))
+            .map { keyFor(it) to it }
+            .filter { (key, _) -> key !in claimed }
+            .distinctBy { it.first }
+            .groupBy({ Utils.getSha1(it.second) }, { it.first })
+        synchronized(this) {
+            if (data.entries != snapshot) return
+            var changed = false
+            for ((sha, entries) in missing.groupBy { it.sha1 }) {
+                val old = entries.singleOrNull() ?: continue
+                val key = matches[sha]?.singleOrNull() ?: continue
+                if (File(folder, old.fileName).exists() || !File(folder, key).isFile) continue
+                data.entries[data.entries.indexOf(old)] = old.copy(fileName = key)
                 changed = true
             }
+            if (changed) save()
         }
-        if (changed) save()
     }
 
     private fun keyFor(target: File): String = try {

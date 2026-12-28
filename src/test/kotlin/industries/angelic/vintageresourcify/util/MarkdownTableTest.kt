@@ -31,6 +31,7 @@ class MarkdownTableTest {
         fun strip(source: String) = MarkdownRenderer.linkStrip(MarkdownRenderer.parse(source).firstChild as Paragraph)
         val links = strip("-------- [**One Style**](https://one) -------------- [Two](https://two) --------")
         assertEquals(listOf("https://one", "https://two"), links?.map { it.destination })
+        assertEquals(2, strip("----- [One](https://one) ---- [Two](https://two) -----")?.size)
         assertNull(strip("Use [One](https://one) -------- or [Two](https://two)"))
         assertNull(strip("[One](https://one) - [Two](https://two)"))
         assertNull(strip("`--------` [One](https://one)"))

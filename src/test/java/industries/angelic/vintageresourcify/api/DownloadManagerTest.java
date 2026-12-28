@@ -12,6 +12,8 @@ import java.net.URLStreamHandler;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.cert.Certificate;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -32,7 +34,16 @@ public class DownloadManagerTest {
     public TemporaryFolder temporary = new TemporaryFolder();
 
     private URL memoryUrl(AtomicInteger requests) throws Exception {
-        return new URL(null, "https://127.0.0.1/pack.zip", new URLStreamHandler() {
+        return memoryUrl(requests, "pack.zip", new CountDownLatch(0));
+    }
+
+    private URL memoryUrl(AtomicInteger requests, String name, CountDownLatch release) throws Exception {
+        return new URL(null, "https://127.0.0.1/" + name, new URLStreamHandler() {
+
+            @Override
+            protected int hashCode(URL url) {
+                throw new AssertionError("URL hashing may block the client thread on DNS");
+            }
 
             @Override
             protected URLConnection openConnection(URL url) {
@@ -41,6 +52,11 @@ public class DownloadManagerTest {
                     @Override
                     public InputStream getInputStream() {
                         requests.incrementAndGet();
+                        try {
+                            assertTrue(release.await(5, TimeUnit.SECONDS));
+                        } catch (InterruptedException e) {
+                            throw new AssertionError(e);
+                        }
                         return new ByteArrayInputStream("abc".getBytes(StandardCharsets.UTF_8));
                     }
 
@@ -77,6 +93,43 @@ public class DownloadManagerTest {
                 };
             }
         });
+    }
+
+    @Test
+    public void cancellationBelongsToOneRequestEvenWhenTheUrlIsReused() throws Exception {
+        DownloadManager manager = DownloadManager.INSTANCE;
+        CountDownLatch release = new CountDownLatch(1);
+        URL url = memoryUrl(new AtomicInteger(), "first.zip", release);
+        AtomicInteger queuedRequests = new AtomicInteger();
+        File cancelled = temporary.newFile("cancelled.zip");
+        CompletableFuture<DownloadResult> retry;
+        CompletableFuture<DownloadResult> other;
+        try {
+            CompletableFuture<DownloadResult> active = manager.download(cancelled, null, url, false, null);
+            other = manager
+                .download(temporary.newFile(), null, memoryUrl(new AtomicInteger(), "other.zip", release), false, null);
+            CompletableFuture<DownloadResult> queued = manager
+                .download(temporary.newFile(), null, memoryUrl(queuedRequests, "queued.zip", release), false, null);
+            manager.cancelDownload(queued);
+            assertEquals(DownloadResult.CANCELLED, queued.get(1, TimeUnit.SECONDS));
+            assertEquals(0, queuedRequests.get());
+
+            CompletableFuture<DownloadResult> duplicate = manager.download(temporary.newFile(), null, url, false, null);
+            assertEquals(DownloadResult.FAILED, duplicate.get(1, TimeUnit.SECONDS));
+            manager.cancelDownload(duplicate);
+            assertFalse(active.isDone());
+            manager.cancelDownload(active);
+            assertEquals(DownloadResult.CANCELLED, active.get(1, TimeUnit.SECONDS));
+
+            retry = manager.download(temporary.newFile(), null, url, false, null);
+            manager.cancelDownload(active);
+            assertNotNull(manager.getProgress(url));
+        } finally {
+            release.countDown();
+        }
+        assertEquals(DownloadResult.SUCCESS, retry.get(5, TimeUnit.SECONDS));
+        assertEquals(DownloadResult.SUCCESS, other.get(5, TimeUnit.SECONDS));
+        assertEquals(0L, cancelled.length());
     }
 
     @Test

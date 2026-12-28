@@ -15,7 +15,8 @@ internal data class ProjectLayout(val width: Int, val height: Int) {
     val textWidth = dialogWidth - 20
     val buttonTop = dialogHeight - 28
     val notesTop = 57
-    fun notesHeight(hasStatus: Boolean) = buttonTop - 6 - notesTop - if (hasStatus) 24 else 0
+    fun notesHeight(hasStatus: Boolean, extraRow: Boolean = false) =
+        buttonTop - 6 - notesTop - (if (hasStatus) 24 else 0) - (if (extraRow) 24 else 0)
 }
 
 /** Reserve the right-hand actions first so the status cannot overlap them. */

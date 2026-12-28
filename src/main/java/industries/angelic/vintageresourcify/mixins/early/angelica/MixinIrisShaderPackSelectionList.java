@@ -62,10 +62,14 @@ public class MixinIrisShaderPackSelectionList {
 
     @Inject(method = "refresh", at = @At("RETURN"), remap = false)
     private void resourcify$restoreSelection(CallbackInfo ci) {
+        // Iris clears entries but retains the old references if a file disappeared during a watcher refresh.
+        ShaderPackSelectionList list = (ShaderPackSelectionList) (Object) this;
+        if (list.getApplied() != null && !this.entries.contains(list.getApplied())) list.setApplied(null);
+        if (list.getSelected() != null && !this.entries.contains(list.getSelected())) list.setSelected(null);
         if (this.resourcify$pendingSelection == null) return;
         for (BaseEntry entry : this.entries) {
             if (entry instanceof ShaderPackEntry pack && this.resourcify$pendingSelection.equals(pack.getPackName())) {
-                ((ShaderPackSelectionList) (Object) this).setSelected(pack);
+                list.setSelected(pack);
                 return;
             }
         }

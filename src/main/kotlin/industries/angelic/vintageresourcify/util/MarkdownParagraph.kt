@@ -35,6 +35,7 @@ class MarkdownParagraph(
     runs: List<Run>,
     private val maxWidth: Int,
     private val theme: MarkdownTheme,
+    private val preserveIndent: Boolean = false,
 ) : ParentWidget<MarkdownParagraph>() {
 
     /** Inline run produced by [MarkdownRenderer]. [styles] is a leading run of `§x` codes. */
@@ -57,8 +58,16 @@ class MarkdownParagraph(
         val (segs, h) = layout(runs)
         totalHeight = h
         textSegments = segs.filter { it.linkUrl == null }
-        for (s in segs.filter { it.linkUrl != null }) {
-            child(LinkSpan(s.text, s.color, s.linkUrl!!).left(s.x).top(s.y).size(s.w, lineHeight()))
+        // Include the spaces between words in a single line's hover/click target.
+        var i = 0
+        while (i < segs.size) {
+            val first = segs[i++]
+            val url = first.linkUrl ?: continue
+            val start = i - 1
+            while (i < segs.size && segs[i].y == first.y && segs[i].linkUrl == url) i++
+            val last = segs[i - 1]
+            child(LinkSpan(segs.subList(start, i), url).left(first.x).top(first.y)
+                .size(last.x + last.w - first.x, lineHeight()))
         }
     }
 
@@ -69,113 +78,88 @@ class MarkdownParagraph(
     private fun layout(runs: List<Run>): Pair<List<Segment>, Int> {
         val fr = Minecraft.getMinecraft().fontRenderer ?: return emptyList<Segment>() to 12
         val lineHeight = fr.FONT_HEIGHT + 1
-        data class Tok(val text: String, val isSpace: Boolean, val styles: String, val color: Int, val linkUrl: String?)
-        val toks = mutableListOf<Tok>()
-        for (run in runs) {
-            val color = if (run.linkUrl != null) theme.link else theme.text
-            if (run.text == "\n") {
-                toks.add(Tok("\n", false, run.styles, color, null))
-                continue
-            }
-            val parts = run.text.split(' ')
-            for ((i, p) in parts.withIndex()) {
-                if (i > 0) toks.add(Tok(" ", true, run.styles, color, run.linkUrl))
-                if (p.isNotEmpty()) toks.add(Tok(p, false, run.styles, color, run.linkUrl))
-            }
-        }
         val out = mutableListOf<Segment>()
         var x = 0
         var y = 0
-        var i = 0
-        while (i < toks.size) {
-            val t = toks[i]
-            if (t.text == "\n") {
-                x = 0
-                y += lineHeight
-                i++
+
+        fun newline() {
+            x = 0
+            y += lineHeight
+        }
+
+        for (run in runs) {
+            if (run.text == "\n") {
+                newline()
                 continue
             }
-            if (t.isSpace) {
-                if (x > 0) x += widthOf(fr, t.styles, " ")
-                i++
-                continue
-            }
-            val renderedText = renderText(t.styles, t.text)
-            val styledW = fr.getStringWidth(renderedText)
-            if (x + styledW > maxWidth && x > 0) {
-                x = 0
-                y += lineHeight
-                continue
-            }
-            if (styledW > maxWidth) {
-                // Long URL etc. - break across lines at character boundaries.
-                var remaining = t.text
-                while (remaining.isNotEmpty()) {
-                    val fit = greedyFit(fr, t.styles, remaining, maxWidth)
-                    val chunk = remaining.substring(0, fit)
-                    val renderedChunk = renderText(t.styles, chunk)
-                    val w = fr.getStringWidth(renderedChunk)
-                    out.add(Segment(renderedChunk, t.color, x, y, w, t.linkUrl))
-                    remaining = remaining.substring(fit)
-                    if (remaining.isNotEmpty()) {
-                        x = 0
-                        y += lineHeight
-                    } else {
-                        x += w
+            val color = if (run.linkUrl == null) theme.text else theme.link
+            val spaceWidth = fr.getStringWidth(renderText(run.styles, " "))
+            var start = 0
+            while (start < run.text.length) {
+                if (run.text[start] == ' ') {
+                    if (x > 0 || preserveIndent) x += spaceWidth
+                    start++
+                    continue
+                }
+                val end = run.text.indexOf(' ', start).let { if (it == -1) run.text.length else it }
+                val word = run.text.substring(start, end)
+                val rendered = renderText(run.styles, word)
+                val w = fr.getStringWidth(rendered)
+                if (x > 0 && x + w > maxWidth) newline()
+                if (w <= maxWidth) {
+                    out += Segment(rendered, color, x, y, w, run.linkUrl)
+                    x += w
+                } else {
+                    wrapWord(word, maxWidth, { fr.getStringWidth(renderText(run.styles, it)) }) { chunk ->
+                        if (x > 0) newline()
+                        val text = renderText(run.styles, chunk)
+                        val width = fr.getStringWidth(text)
+                        out += Segment(text, color, x, y, width, run.linkUrl)
+                        x += width
                     }
                 }
-                i++
-                continue
+                start = end
             }
-            out.add(Segment(renderedText, t.color, x, y, styledW, t.linkUrl))
-            x += styledW
-            i++
         }
         return out to (y + lineHeight)
     }
 
     private fun renderText(styles: String, text: String): String = "§r$styles$text§r"
 
-    private fun widthOf(fr: net.minecraft.client.gui.FontRenderer, styles: String, text: String): Int =
-        fr.getStringWidth(renderText(styles, text))
-
-    private fun greedyFit(fr: net.minecraft.client.gui.FontRenderer, styles: String, s: String, maxW: Int): Int {
-        var lo = 1
-        var hi = s.length
-        var best = 1
-        while (lo <= hi) {
-            val mid = (lo + hi) / 2
-            if (widthOf(fr, styles, s.substring(0, mid)) <= maxW) {
-                best = mid
-                lo = mid + 1
-            } else {
-                hi = mid - 1
-            }
-        }
-        return best
-    }
-
     override fun draw(context: ModularGuiContext, widgetTheme: WidgetThemeEntry<*>) {
         val fr = Minecraft.getMinecraft().fontRenderer ?: return
-        for (s in textSegments) {
+        // One fenced block may span thousands of lines. Skip off-screen text
+        // before submitting any glyphs, including when deeply scrolled.
+        val top = context.unTransformY(0f, 0f) - lineHeight()
+        val bottom = context.unTransformY(0f, context.screenArea.height.toFloat())
+        var lo = 0
+        var hi = textSegments.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (textSegments[mid].y < top) lo = mid + 1 else hi = mid
+        }
+        for (i in lo until textSegments.size) {
+            val s = textSegments[i]
+            if (s.y > bottom) break
             fr.drawString(s.text, s.x, s.y, 0xFF shl 24 or (s.color and 0xFFFFFF), false)
         }
     }
 
     /** A single clickable link span. Draws its own text; hover/click/tooltip via MUI2. */
     private class LinkSpan(
-        private val text: String,
-        private val color: Int,
+        private val segments: List<Segment>,
         private val linkUrl: String,
     ) : Widget<LinkSpan>(), Interactable {
 
         init {
-            tooltip().addLine(linkUrl)
+            tooltip().addLine(if (linkUrl.length > 180) linkUrl.take(179) + "…" else linkUrl)
         }
 
         override fun draw(context: ModularGuiContext, widgetTheme: WidgetThemeEntry<*>) {
             val fr = Minecraft.getMinecraft().fontRenderer ?: return
-            fr.drawString(text, 0, 0, 0xFF shl 24 or (color and 0xFFFFFF), false)
+            for (s in segments) {
+                fr.drawString(s.text, s.x - segments.first().x, 0, 0xFF shl 24 or (s.color and 0xFFFFFF), false)
+            }
         }
 
         override fun onMousePressed(mouseButton: Int): Interactable.Result =
@@ -187,5 +171,28 @@ class MarkdownParagraph(
             UrlOpener.openLinkPrompted(linkUrl, Minecraft.getMinecraft().currentScreen)
             return Interactable.Result.SUCCESS
         }
+    }
+}
+
+/** Probe from the current offset so a long URL never copies or measures its entire remaining tail per line. */
+internal fun wrapWord(word: String, width: Int, measure: (String) -> Int, emit: (String) -> Unit) {
+    var start = 0
+    while (start < word.length) {
+        var fit = start + 1
+        var high = start + 2
+        while (high <= word.length && measure(word.substring(start, high)) <= width) {
+            fit = high
+            high += high - start
+        }
+        high = minOf(high - 1, word.length)
+        while (fit < high) {
+            val mid = (fit + high + 1) / 2
+            if (measure(word.substring(start, mid)) <= width) fit = mid else high = mid - 1
+        }
+        if (fit < word.length && word[fit].isLowSurrogate() && word[fit - 1].isHighSurrogate()) {
+            fit += if (fit == start + 1) 1 else -1
+        }
+        emit(word.substring(start, fit))
+        start = fit
     }
 }

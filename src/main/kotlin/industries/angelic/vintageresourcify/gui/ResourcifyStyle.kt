@@ -202,6 +202,12 @@ internal class SodiumList : ListWidget<IWidget, SodiumList>() {
     }
 
     private var relativeScroll: Double? = null
+    private var pendingScroll: Int? = null
+
+    fun scrollAfterResize(position: Int) {
+        pendingScroll = position
+        if (isValid) scheduleResize()
+    }
 
     fun rememberScroll() {
         val data = scrollArea.scrollY ?: return
@@ -211,6 +217,10 @@ internal class SodiumList : ListWidget<IWidget, SodiumList>() {
 
     override fun postResize() {
         super.postResize()
+        pendingScroll?.let {
+            pendingScroll = null
+            scrollArea.scrollY?.scrollTo(scrollArea, it)
+        }
         val fraction = relativeScroll ?: return
         relativeScroll = null
         val data = scrollArea.scrollY ?: return

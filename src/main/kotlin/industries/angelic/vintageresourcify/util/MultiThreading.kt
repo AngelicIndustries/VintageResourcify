@@ -47,3 +47,11 @@ fun <U> supplyAsync(supplier: Supplier<U>): CompletableFuture<U> = MultiThreadin
 fun runAsync(runnable: Runnable): CompletableFuture<Void> = MultiThreading.runAsync(runnable)
 
 fun <U> supply(supplier: Supplier<U>): CompletableFuture<U> = CompletableFuture.completedFuture(supplier.get())
+
+/** A provider may fail before returning its future. Route both failures through the same UI. */
+internal fun <T> providerRequest(fetch: () -> CompletableFuture<T>): CompletableFuture<T> =
+    try {
+        fetch()
+    } catch (failure: Exception) {
+        CompletableFuture<T>().apply { completeExceptionally(failure) }
+    }

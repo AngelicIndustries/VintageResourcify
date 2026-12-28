@@ -17,6 +17,7 @@
 
 package industries.angelic.vintageresourcify.gui.projectpage
 
+import com.cleanroommc.modularui.api.IMuiScreen
 import com.cleanroommc.modularui.api.drawable.IKey
 import com.cleanroommc.modularui.api.drawable.IDrawable
 import com.cleanroommc.modularui.api.widget.Interactable
@@ -47,6 +48,7 @@ import industries.angelic.vintageresourcify.gui.SodiumList
 import industries.angelic.vintageresourcify.gui.ChoiceMenu
 import industries.angelic.vintageresourcify.gui.VERSION_SELECTOR_WIDTH
 import industries.angelic.vintageresourcify.gui.SELECTOR_HEIGHT
+import industries.angelic.vintageresourcify.gui.selectorText
 import industries.angelic.vintageresourcify.gui.PopupPanel
 import industries.angelic.vintageresourcify.gui.sodiumSurface
 import industries.angelic.vintageresourcify.gui.sodiumTransparent
@@ -58,6 +60,8 @@ import industries.angelic.vintageresourcify.services.IVersion
 import industries.angelic.vintageresourcify.services.ProjectType
 import industries.angelic.vintageresourcify.util.AsyncIcon
 import industries.angelic.vintageresourcify.util.formatCompact
+import industries.angelic.vintageresourcify.util.ClientGuiTasks
+import industries.angelic.vintageresourcify.util.PackHostCompat
 import industries.angelic.vintageresourcify.util.DownloadManager
 import industries.angelic.vintageresourcify.util.DownloadResolver
 import industries.angelic.vintageresourcify.util.DownloadResult
@@ -81,7 +85,8 @@ import industries.angelic.vintageresourcify.config.Config
 import industries.angelic.vintageresourcify.util.ResourcifySounds
 import industries.angelic.vintageresourcify.util.ShaderGuiHelper
 import industries.angelic.vintageresourcify.util.UrlOpener
-import industries.angelic.vintageresourcify.util.getImageAsync
+import industries.angelic.vintageresourcify.util.ImageSize
+import industries.angelic.vintageresourcify.util.RemoteImage
 import industries.angelic.vintageresourcify.util.localize
 import industries.angelic.vintageresourcify.util.toURL
 import org.commonmark.node.Node
@@ -90,15 +95,14 @@ import net.minecraft.client.gui.Gui
 import net.minecraft.client.gui.GuiScreen
 import net.minecraft.client.gui.GuiScreenResourcePacks
 import net.minecraft.client.gui.ScaledResolution
-import net.minecraft.client.renderer.texture.DynamicTexture
-import net.minecraft.client.renderer.texture.TextureUtil
 import net.minecraft.util.ResourceLocation
 import net.minecraft.util.EnumChatFormatting
 import org.lwjgl.opengl.GL11
-import java.awt.image.BufferedImage
 import java.io.File
 import java.net.URL
 import java.util.concurrent.CompletableFuture
+import industries.angelic.vintageresourcify.util.providerRequest
+import industries.angelic.vintageresourcify.util.supplyAsync
 
 private class SimpleButton : ButtonWidget<SimpleButton>()
 private class Container : ParentWidget<Container>()
@@ -173,22 +177,20 @@ private class GalleryImageWidget(
     private val dismiss: () -> Unit,
 ) : Widget<GalleryImageWidget>(), Interactable {
     private var requestedUrl: URL? = null
-    private var loadingUrl: URL? = null
-    private var failedUrl: URL? = null
-    private var texture: DynamicTexture? = null
-    private var imgW = 0
-    private var imgH = 0
+    private val image = RemoteImage(this, ImageSize.GALLERY)
 
     fun clear() {
         requestedUrl = null
-        loadingUrl = null
-        failedUrl = null
-        texture?.let { TextureUtil.deleteTexture(it.glTextureId) }
-        texture = null
+        image.clear()
+    }
+
+    override fun dispose() {
+        clear()
+        super.dispose()
     }
 
     fun show(url: URL?) {
-        if (url != null && url.toExternalForm() == requestedUrl?.toExternalForm() && failedUrl == null) return
+        if (url != null && url.toExternalForm() == requestedUrl?.toExternalForm() && !image.failed) return
         clear()
         requestedUrl = url
         if (url == null) {
@@ -196,7 +198,6 @@ private class GalleryImageWidget(
             return
         }
         setStatus(localize("resourcify.gallery.loading_image"))
-        ensureRequested()
     }
 
     override fun onMousePressed(mouseButton: Int): Interactable.Result {
@@ -208,36 +209,17 @@ private class GalleryImageWidget(
     }
 
     override fun draw(context: ModularGuiContext, widgetTheme: WidgetThemeEntry<*>) {
-        ensureRequested()
-        val image = texture ?: return
-        val w = imgW
-        val h = imgH
-        if (w <= 0 || h <= 0) return
+        image.request(requestedUrl ?: return) {
+            setStatus(if (image.failed) localize("resourcify.gallery.failed_image") else null)
+        }
         val bounds = renderedImageBounds() ?: return
-
-        GL11.glEnable(GL11.GL_TEXTURE_2D)
-        GL11.glEnable(GL11.GL_BLEND)
-        GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA)
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, image.glTextureId)
-        GL11.glColor4f(1f, 1f, 1f, 1f)
-        Gui.func_152125_a(
-            bounds.x,
-            bounds.y,
-            0f,
-            0f,
-            w,
-            h,
-            bounds.width,
-            bounds.height,
-            w.toFloat(),
-            h.toFloat(),
-        )
+        image.draw(bounds.x, bounds.y, bounds.width, bounds.height)
     }
 
     private fun renderedImageBounds(): ImageBounds? {
-        val w = imgW
-        val h = imgH
-        if (texture == null || w <= 0 || h <= 0) return null
+        val w = image.width
+        val h = image.height
+        if (w <= 0 || h <= 0) return null
         val areaW = getArea().width.coerceAtLeast(1)
         val areaH = getArea().height.coerceAtLeast(1)
         val marginX = minOf(GALLERY_OVERLAY_MARGIN + GALLERY_ARROW_SIZE + GALLERY_ARROW_GAP, areaW / 4)
@@ -246,45 +228,6 @@ private class GalleryImageWidget(
         val drawW = (w * scale).toInt().coerceAtLeast(1)
         val drawH = (h * scale).toInt().coerceAtLeast(1)
         return ImageBounds((areaW - drawW) / 2, (areaH - drawH) / 2, drawW, drawH)
-    }
-
-    private fun ensureRequested() {
-        val url = requestedUrl ?: return
-        if (loadingUrl === url || failedUrl === url || texture != null) return
-        loadingUrl = url
-        try {
-            url.getImageAsync().whenComplete { img, error ->
-                Minecraft.getMinecraft().func_152344_a {
-                    if (!isValid() || requestedUrl !== url) return@func_152344_a
-                    loadingUrl = null
-                    if (error != null || img == null) {
-                        VintageResourcify.LOG.warn("Failed to load gallery image {}", url, error)
-                        failedUrl = url
-                        setStatus(localize("resourcify.gallery.failed_image"))
-                        return@func_152344_a
-                    }
-                    adoptImage(url, img)
-                }
-            }
-        } catch (e: Exception) {
-            loadingUrl = null
-            failedUrl = url
-            VintageResourcify.LOG.warn("Failed to request gallery image {}", url, e)
-            setStatus(localize("resourcify.gallery.failed_image"))
-        }
-    }
-
-    private fun adoptImage(url: URL, img: BufferedImage) {
-        try {
-            texture = DynamicTexture(img)
-            imgW = img.width
-            imgH = img.height
-            failedUrl = null
-            setStatus(null)
-        } catch (e: Exception) {
-            VintageResourcify.LOG.warn("Failed to register gallery image texture {}", url, e)
-            setStatus(localize("resourcify.gallery.failed_image"))
-        }
     }
 
     private data class ImageBounds(val x: Int, val y: Int, val width: Int, val height: Int)
@@ -359,9 +302,7 @@ class ProjectScreen(
     val descriptionList = SodiumList()
         .sodiumTransparent()
         .child(TextWidget(IKey.str(localize("resourcify.project.loading_description"))).color(markdownText))
-    val versionsList = SodiumList()
-        .sodiumTransparent()
-        .child(TextWidget(IKey.str(localize("resourcify.project.loading_versions"))).color(style.textPrimary))
+    val versionsList = SodiumList().sodiumTransparent()
     val versionFilterHolder = Container()
         .sodiumTransparent()
     val selectedMcVersion = arrayOf<String?>(initialMcVersion)
@@ -397,10 +338,14 @@ class ProjectScreen(
     val browserDownloadUrl = arrayOf<URL?>(null)
     var downloadRequestToken = 0
     var resolutionFuture: CompletableFuture<*>? = null
+    var transfer: CompletableFuture<DownloadResult>? = null
     lateinit var updateDownloadWidgets: () -> Unit
 
-    var copies = emptyList<InstalledPackLookup.Install>()
-    var copyIndex = 0
+    var copies = CopySelection(emptyList())
+    // Remember only explicit choices, so inspecting a different release
+    // doesn't silently redirect a subsequent replacement to the first ZIP.
+    var chosenFile: File? = null
+    fun projectFiles() = InstalledPackLookup.projectFiles(type, packsFolder, platformId, project.getId())
     var replacing: InstalledPackLookup.Install? = null
     val extraAction = SimpleButton()
     val chooseCopy = SimpleButton()
@@ -427,14 +372,28 @@ class ProjectScreen(
 
     fun showPackState(file: File) {
         downloadedFile[0] = file
+        if (isShader && canManagePacks && !ShaderGuiHelper.canSelect(file)) {
+            setDownloadState(DownloadPanelState.DONE, localize("resourcify.download.shadowed"))
+            return
+        }
         val active = InstalledPackLookup.enabled(type, file)
         val label = if (active) "resourcify.download.enabled" else "resourcify.version.downloaded"
         setDownloadState(DownloadPanelState.DONE, localize(label), inline = true)
     }
 
-    fun showExistingCopy(version: IVersion): Boolean {
-        val matches = copies.filter { InstalledPackLookup.isVersionInstalled(listOf(it.entry), platformId, version) }
-        val copy = matches.firstOrNull { InstalledPackLookup.enabled(type, it.file) } ?: matches.firstOrNull() ?: return false
+    fun showExistingCopy(version: IVersion, preferred: File? = null): Boolean {
+        val files = projectFiles()
+        val matches = InstalledPackLookup.matching(files, platformId, version)
+        val desired = preferred?.absoluteFile ?: chosenFile
+        val copy = matches.firstOrNull { it.file.absoluteFile == desired }
+            ?: matches.firstOrNull { InstalledPackLookup.enabled(type, it.file) }
+            ?: matches.firstOrNull()
+        if (copy == null) {
+            val candidates = if (preferred == null) files else emptyList()
+            copies = CopySelection(candidates, candidates.firstOrNull { it.file.absoluteFile == desired })
+            return false
+        }
+        copies = CopySelection(matches, copy)
         showPackState(copy.file)
         return true
     }
@@ -450,6 +409,7 @@ class ProjectScreen(
                 setDownloadState(DownloadPanelState.CANCELLED, localize("resourcify.download.cancelled"))
             else -> {
                 if (duplicate) {
+                    copies = CopySelection(emptyList())
                     downloadedFile[0] = target
                     setDownloadState(DownloadPanelState.DONE, localize("resourcify.pack.duplicate", target.name))
                     return
@@ -478,7 +438,7 @@ class ProjectScreen(
                         VintageResourcify.LOG.warn("Failed to refresh downloaded pack metadata for {}", target.name, e)
                     }
                 }
-                showPackState(target)
+                if (!showExistingCopy(version, target)) showPackState(target)
                 PackScreensAddition.packChangedInBrowser(type, target)
                 refreshVersionsHolder[0]?.invoke()
                 ResourcifySounds.downloadComplete()
@@ -513,7 +473,7 @@ class ProjectScreen(
                 } else if (replacement != null && replace != null) {
                     Platform.applyReplacements(listOf(replacement), isShader)
                     PackScreensAddition.packChangedInBrowser(type, replace.file)
-                    showPackState(replace.file)
+                    if (!showExistingCopy(version, replace.file)) showPackState(replace.file)
                     refreshVersionsHolder[0]?.invoke()
                     ResourcifySounds.downloadComplete()
                 } else {
@@ -541,7 +501,7 @@ class ProjectScreen(
         CompletableFuture.runAsync {
             val stage = try { PackFiles.stage(target.parentFile) } catch (_: Exception) {
                 Minecraft.getMinecraft().func_152344_a {
-                    if (token == downloadRequestToken) setDownloadState(DownloadPanelState.BROWSER,
+                    if (token == downloadRequestToken && downloadPanel.isOpen) setDownloadState(DownloadPanelState.BROWSER,
                         localize("resourcify.download.failed"))
                 }
                 return@runAsync
@@ -581,8 +541,12 @@ class ProjectScreen(
             }
             return
         }
-        copies = InstalledPackLookup.projectFiles(type, packsFolder, platformId, project.getId())
         if (showExistingCopy(version)) return
+        val replace = replacing
+        if (replace != null && replace !in copies.files) {
+            setDownloadState(DownloadPanelState.FAILED, localize("resourcify.pack.changed"))
+            return
+        }
         val target = try {
             DownloadResolver.targetFile(packsFolder, version)
         } catch (e: Exception) {
@@ -591,13 +555,12 @@ class ProjectScreen(
             return
         }
         val token = ++downloadRequestToken
-        val replace = replacing
         downloadUrl[0] = null
         downloadedFile[0] = target
         setDownloadState(DownloadPanelState.DOWNLOADING, localize("resourcify.download.resolving"))
         resolutionFuture = DownloadResolver.resolve(platformId, version).whenComplete { resolved, error ->
             Minecraft.getMinecraft().func_152344_a {
-                if (token != downloadRequestToken) return@func_152344_a
+                if (token != downloadRequestToken || !downloadPanel.isOpen) return@func_152344_a
                 resolutionFuture = null
                 if (error != null || resolved == null) {
                     completeDownload(version, target, DownloadResult.FAILED, error)
@@ -614,7 +577,9 @@ class ProjectScreen(
                     }
                     downloadUrl[0] = resolved.url
                     setDownloadState(DownloadPanelState.DOWNLOADING, localize("resourcify.download.starting"))
-                    DownloadManager.downloadResolved(platformId, stage, resolved).whenCompleteAsync { result, failure ->
+                    val request = DownloadManager.downloadResolved(platformId, stage, resolved)
+                    transfer = request
+                    request.whenCompleteAsync { result, failure ->
                         finishInstall(version, target, token, stage, result, failure, replace)
                     }
                 }
@@ -627,7 +592,8 @@ class ProjectScreen(
         downloadRequestToken++
         resolutionFuture?.cancel(false)
         resolutionFuture = null
-        downloadUrl[0]?.let { DownloadManager.cancelDownload(it) }
+        transfer?.let { DownloadManager.cancelDownload(it) }
+        transfer = null
         val returnState = when {
             browserDownloadUrl[0] != null -> DownloadPanelState.BROWSER
             else -> DownloadPanelState.CANCELLED
@@ -637,10 +603,15 @@ class ProjectScreen(
 
     fun enableDownloaded(): Boolean {
         val file = downloadedFile[0] ?: return true
-        val enabled = if (isShader) ShaderGuiHelper.enableShaderPack(file) else Platform.enableResourcePack(file)
-        if (enabled && !isShader) {
-            industries.angelic.vintageresourcify.util.PackHostCompat.enable(sourceParent, file)
+        val selected = copies.selected
+        if (!file.isFile || selected != null && selected !in projectFiles()) {
+            setDownloadState(DownloadPanelState.DONE, localize("resourcify.pack.changed"))
+            return true
         }
+        val enabled = runCatching {
+            if (isShader) ShaderGuiHelper.enableShaderPack(file) else Platform.enableResourcePack(file)
+        }.onFailure { VintageResourcify.LOG.warn("Could not enable {}", file, it) }.getOrDefault(false)
+        if (enabled && !isShader) PackHostCompat.enable(sourceParent, file)
         if (enabled) {
             InstalledPackLookup.revision++
             refreshVersionsHolder[0]?.invoke()
@@ -652,15 +623,27 @@ class ProjectScreen(
     }
 
     fun openManageScreen(): Boolean {
-        if (isShader) {
-            if (!ShaderGuiHelper.openShaderPackScreen(sourceParent) && sourceParent != null) {
-                Minecraft.getMinecraft().displayGuiScreen(sourceParent)
+        val from = client.currentScreen
+        ClientGuiTasks.runNextClientTick {
+            if (client.currentScreen !== from || !downloadPanel.isOpen) return@runNextClientTick
+            // Reuse the host that opened the browser to preserve pending edits, filter and scroll.
+            val original = generateSequence(context.parentScreen) { (it as? IMuiScreen)?.screen?.context?.parentScreen }
+                .take(8).firstOrNull {
+                    if (isShader) ShaderGuiHelper.isShaderPackScreen(it)
+                    else it is GuiScreenResourcePacks || PackHostCompat.isScreen(it)
+                }
+            when {
+                original != null -> {
+                    client.displayGuiScreen(original)
+                    if (PackHostCompat.isScreen(original)) PackHostCompat.refreshCurrent()
+                }
+                isShader -> if (!ShaderGuiHelper.openShaderPackScreen(sourceParent)) client.displayGuiScreen(sourceParent)
+                PackHostCompat.isScreen(sourceParent) -> {
+                    client.displayGuiScreen(sourceParent)
+                    PackHostCompat.refreshCurrent()
+                }
+                else -> client.displayGuiScreen(GuiScreenResourcePacks(sourceParent))
             }
-        } else {
-            if (industries.angelic.vintageresourcify.util.PackHostCompat.isScreen(sourceParent)) {
-                Minecraft.getMinecraft().displayGuiScreen(sourceParent)
-                industries.angelic.vintageresourcify.util.PackHostCompat.refreshCurrent()
-            } else Minecraft.getMinecraft().displayGuiScreen(GuiScreenResourcePacks(sourceParent))
         }
         return true
     }
@@ -679,12 +662,18 @@ class ProjectScreen(
     }
 
     var changelogRequest = 0
+    // Even a cache hit can contain a long README. Keep parsing off the render thread.
+    fun loadMarkdown(fetch: () -> CompletableFuture<String>): CompletableFuture<Node?> =
+        providerRequest(fetch).thenCompose { text ->
+            supplyAsync { text?.takeUnless { it.isBlank() }?.let(MarkdownRenderer::parse) }
+        }
+
     fun loadChangelog(version: IVersion) {
         val request = ++changelogRequest
         notesSource = null
         downloadChangelogList.removeAll()
         downloadChangelogList.child(TextWidget(IKey.str(localize("resourcify.project.loading_changelog"))).color(markdownText))
-        version.getChangeLog().whenComplete { changelog, error ->
+        loadMarkdown(version::getChangeLog).whenComplete { document, error ->
             Minecraft.getMinecraft().func_152344_a {
                 if (request != changelogRequest || !downloadPanel.isOpen) return@func_152344_a
                 downloadChangelogList.removeAll()
@@ -692,12 +681,11 @@ class ProjectScreen(
                     downloadChangelogList.child(TextWidget(IKey.str(localize("resourcify.project.failed_changelog"))).color(markdownText))
                     return@func_152344_a
                 }
-                if (changelog.isNullOrBlank()) {
+                if (document == null) {
                     downloadChangelogList.child(TextWidget(IKey.str(localize("resourcify.project.no_changelog"))).color(markdownText))
                     return@func_152344_a
                 }
                 try {
-                    val document = MarkdownRenderer.parse(changelog)
                     notesSource = document
                     renderMarkdown(downloadChangelogList, document, downloadTextW - 8 - ResourcifyStyle.SODIUM_SCROLLBAR_WIDTH)
                 } catch (error: Exception) {
@@ -710,8 +698,7 @@ class ProjectScreen(
 
     fun openDownloadPanel(version: IVersion) {
         if (downloadState[0] == DownloadPanelState.DOWNLOADING) return
-        copies = InstalledPackLookup.projectFiles(type, packsFolder, platformId, project.getId())
-        copyIndex = 0
+        transfer = null
         replacing = null
         browserDownloadUrl[0] = null
         selectedDownloadVersion[0] = version
@@ -725,13 +712,12 @@ class ProjectScreen(
 
     fun renderVersions() {
         versionsList.removeAll()
-        val files = InstalledPackLookup.projectFiles(type, packsFolder, platformId, project.getId())
-        val projectInstalls = files.map { it.entry }
+        val files = projectFiles()
         projectStatus = InstalledPackLookup.status(type, files)
         val selected = selectedMcVersion[0]
         val matching = if (selected == null) allVersions[0]
         else allVersions[0].filter { it.getMinecraftVersions().contains(selected) }
-        quickVersion = if (projectInstalls.isEmpty() && DistributionPolicy.canDownloadFrom(platformId))
+        quickVersion = if (files.isEmpty() && DistributionPolicy.canDownloadFrom(platformId))
             matching.filter { it.getProjectId() == project.getId() && compatibility(it) == PackCompatibility.MATCH }
                 .maxByOrNull { runCatching { java.time.Instant.parse(it.getReleaseDate()) }.getOrDefault(java.time.Instant.MIN) }
         else null
@@ -748,12 +734,12 @@ class ProjectScreen(
             versionsList.child(TextWidget(IKey.str(label)).color(style.textPrimary))
             return
         }
-        val buttonW = 56
+        val buttonW = (client.fontRenderer.getStringWidth(localize("resourcify.download.download")) + 10).coerceIn(56, 84)
         val buttonRightInset = 6
         val nameLeft = 8
         matching.forEach { version: IVersion ->
             val review = compatibility(version)
-            val matches = files.filter { InstalledPackLookup.isVersionInstalled(listOf(it.entry), platformId, version) }
+            val matches = InstalledPackLookup.matching(files, platformId, version)
             val installed = matches.isNotEmpty()
             val displayName = version.getVersionNumber()?.takeIf { it.isNotBlank() } ?: version.getName()
             val nameWidget = SingleLineText(displayName)
@@ -799,9 +785,11 @@ class ProjectScreen(
     refreshVersionsHolder[0] = ::renderVersions
 
     fun loadVersions() {
-        project.getVersions().whenComplete { versions, error ->
+        versionsList.removeAll()
+        versionsList.child(TextWidget(IKey.str(localize("resourcify.project.loading_versions"))).color(style.textPrimary))
+        providerRequest(project::getVersions).whenComplete { versions, error ->
             Minecraft.getMinecraft().func_152344_a {
-                if (error != null) {
+                if (error != null || versions == null) {
                     VintageResourcify.LOG.warn("Failed to load versions for project {}", project.getId(), error)
                     versionsList.removeAll()
                     versionsList.child(TextWidget(IKey.str(localize("resourcify.project.failed_versions"))).color(style.textPrimary))
@@ -833,18 +821,17 @@ class ProjectScreen(
     }
 
     fun loadDescription() {
-        project.getDescription().whenComplete { rawMd, error ->
+        loadMarkdown(project::getDescription).whenComplete { document, error ->
             Minecraft.getMinecraft().func_152344_a {
                 descriptionList.removeAll()
                 if (error != null) {
                     VintageResourcify.LOG.warn("Failed to load description for project {}", project.getId(), error)
                     descriptionList.child(TextWidget(IKey.str(localize("resourcify.project.failed_description"))).color(markdownText))
-                } else if (rawMd.isBlank()) {
+                } else if (document == null) {
                     VintageResourcify.LOG.info("Project {} returned an empty description", project.getId())
                     descriptionList.child(TextWidget(IKey.str(localize("resourcify.project.no_description"))).color(markdownText))
                 } else {
                     try {
-                        val document = MarkdownRenderer.parse(rawMd)
                         descriptionSource = document
                         renderMarkdown(descriptionList, document, descTextW)
                     } catch (t: Throwable) {
@@ -886,7 +873,7 @@ class ProjectScreen(
     val summaryList = SodiumList().top(38).height(27)
         .sodiumTransparent()
         .child(
-            TextWidget(IKey.str(project.getSummary()))
+            TextWidget(IKey.str(project.getSummary().take(2048)))
                 .widthRel(1f)
                 .color(style.textPrimary)
                 .alignment(com.cleanroommc.modularui.utils.Alignment.TopLeft)
@@ -925,7 +912,7 @@ class ProjectScreen(
         if (galleryLoading) return
         galleryLoading = true
         setGalleryMessage(localize("resourcify.gallery.loading"))
-        project.getGalleryImages().whenComplete { images, error ->
+        providerRequest(project::getGalleryImages).whenComplete { images, error ->
             Minecraft.getMinecraft().func_152344_a {
                 galleryLoading = false
                 if (!galleryPanel.isOpen) return@func_152344_a
@@ -1014,28 +1001,34 @@ class ProjectScreen(
     val downloadStatusText = TextWidget(IKey.dynamic {
         val progress = (currentDownloadProgress() * 100f).toInt().coerceIn(0, 100)
         if (downloadState[0] == DownloadPanelState.DOWNLOADING) trimPanelText("${downloadStatus} ($progress%)", downloadTextW)
-        else if (downloadState[0] == DownloadPanelState.READY && copies.size == 1)
-            trimPanelText(localize("resourcify.download.replace_target", copies.single().file.name), downloadTextW)
-        else if (downloadState[0] == DownloadPanelState.READY && copies.size > 1) ""
+        else if (downloadState[0] == DownloadPanelState.READY && copies.files.size == 1)
+            trimPanelText(localize("resourcify.download.replace_target", copies.files.single().entry.fileName), downloadTextW)
+        else if (downloadState[0] == DownloadPanelState.READY && copies.files.size > 1) ""
         else trimPanelText(downloadStatus, if (inlineStatus) downloadStatusWidth else downloadTextW)
     })
         .bottom(43).left(downloadInnerLeft).right(downloadInnerLeft).height(10)
         .color(style.textPrimary)
         .alignment(com.cleanroommc.modularui.utils.Alignment.CenterLeft)
+    downloadStatusText.tooltip().addLine(IKey.dynamic {
+        if (downloadState[0] == DownloadPanelState.READY) copies.selected?.file?.absolutePath.orEmpty() else downloadStatus
+    })
     chooseCopy.bottom(34).left(downloadInnerLeft).right(downloadInnerLeft).height(18)
         .sodiumButton(style)
         .overlay(IKey.dynamic {
-            val file = copies.getOrNull(copyIndex)?.file
-            val label = if (copies.size > 1) "[${copyIndex + 1}/${copies.size}] ${file?.parentFile?.name}/${file?.name} >" else file?.name.orEmpty()
-            trimPanelText(localize("resourcify.download.replace_target", label), downloadTextW - 8)
+            val selected = copies.selected ?: return@dynamic ""
+            selectorText(localize("resourcify.download.replace_target", copies.label(selected)), downloadTextW)
         }).onMousePressed { btn ->
-            if (btn == 0 && copies.size > 1) copyIndex = (copyIndex + 1) % copies.size
+            if (btn == 0) copies.selected?.let { selected ->
+                choices.show(chooseCopy, copies.files, selected, copies::label) { copy ->
+                    copies.select(copy)
+                    chosenFile = copy.file.absoluteFile
+                    if (downloadState[0] == DownloadPanelState.DONE) showPackState(copy.file)
+                }
+            }
             btn == 0
         }
-    chooseCopy.tooltip().addLine(IKey.dynamic {
-        val file = copies.getOrNull(copyIndex)?.file
-        file?.path.orEmpty() + if (copies.size > 1) " - " + localize("resourcify.download.next") else ""
-    })
+    chooseCopy.tooltip().addLine(IKey.dynamic { copies.selected?.file?.absolutePath.orEmpty() })
+    chooseCopy.tooltip().addLine(localize("resourcify.download.next"))
     extraAction.bottom(10).height(18).sodiumButton(style)
         .overlay(IKey.dynamic {
             when (downloadState[0]) {
@@ -1046,7 +1039,7 @@ class ProjectScreen(
             if (btn == 0) when (downloadState[0]) {
                 DownloadPanelState.BROWSER -> importDownloadedZip()
                 DownloadPanelState.READY -> {
-                    replacing = copies.getOrNull(copyIndex)
+                    replacing = copies.selected
                     if (replacing != null) startDownload()
                 }
                 else -> Unit
@@ -1073,7 +1066,7 @@ class ProjectScreen(
                 DownloadPanelState.BROWSER -> localize("resourcify.download.open_browser")
                 DownloadPanelState.FAILED, DownloadPanelState.CANCELLED -> localize("resourcify.download.retry")
                 DownloadPanelState.READY -> localize(when {
-                    copies.isNotEmpty() -> "resourcify.download.keep"
+                    copies.files.isNotEmpty() -> "resourcify.download.keep"
                     selectedDownloadVersion[0]?.let { compatibility(it) } == PackCompatibility.MATCH -> "resourcify.download.download"
                     else -> "resourcify.download.anyway"
                 })
@@ -1145,7 +1138,9 @@ class ProjectScreen(
     val filename = TextWidget(IKey.dynamic { trimPanelText(currentFileName(), downloadTextW) })
         .top(18).left(downloadInnerLeft).right(downloadInnerLeft).height(10)
         .color(style.textSecondary).alignment(com.cleanroommc.modularui.utils.Alignment.CenterLeft)
-    filename.tooltip().addLine(IKey.dynamic { currentFileName() })
+    filename.tooltip().addLine(IKey.dynamic {
+        if (downloadState[0] == DownloadPanelState.DONE) downloadedFile[0]?.absolutePath.orEmpty() else currentFileName()
+    })
 
     val details = TextWidget(IKey.dynamic {
         val version = selectedDownloadVersion[0] ?: return@dynamic ""
@@ -1183,14 +1178,13 @@ class ProjectScreen(
         val state = downloadState[0]
         val busy = state == DownloadPanelState.DOWNLOADING
         val done = state == DownloadPanelState.DONE
-        val choice = state == DownloadPanelState.READY && copies.isNotEmpty()
+        val choice = state == DownloadPanelState.READY && copies.files.isNotEmpty()
         val showStatus = !inlineStatus && (state != DownloadPanelState.READY || choice)
-        val canEnable = done && canManagePacks && downloadedFile[0]?.let { !InstalledPackLookup.enabled(type, it) } == true
-        managedCopy = if (done) {
-            InstalledPackLookup.projectFiles(type, packsFolder, platformId, project.getId()).firstOrNull {
-                it.file.absoluteFile == downloadedFile[0]?.absoluteFile && PackOverlayRenderer.canDeletePack(it.folder, it.file)
-            }
-        } else null
+        val selectCopy = (choice || done) && copies.files.size > 1
+        val canEnable = done && canManagePacks && downloadedFile[0]?.let {
+            it.isFile && (!isShader || ShaderGuiHelper.canSelect(it)) && !InstalledPackLookup.enabled(type, it)
+        } == true
+        managedCopy = copies.selected?.takeIf { done && PackOverlayRenderer.canDeletePack(it.folder, it.file) }
         val actions = ManageLayout(downloadTextW, canManagePacks, canEnable, managedCopy != null)
         shortManageLabel = actions.shortLabel
         deleteButton.width(actions.deleteWidth).right(downloadInnerLeft + actions.deleteInset)
@@ -1198,7 +1192,7 @@ class ProjectScreen(
         enableDownloadButton.width(actions.enableWidth)
         extraAction.width(if (downloadTextW < 346) 86 else 138).right(downloadInnerLeft + 104)
         manageDownloadButton.width(actions.manageWidth).right(downloadInnerLeft + actions.manageInset)
-        chooseCopy.setEnabled(choice && copies.size > 1)
+        chooseCopy.setEnabled(selectCopy)
         extraAction.setEnabled(choice ||
             state == DownloadPanelState.BROWSER && selectedDownloadVersion[0]?.getSha1()?.isNotBlank() == true)
         startDownloadButton.setEnabled(!busy && !done)
@@ -1207,15 +1201,15 @@ class ProjectScreen(
         manageDownloadButton.setEnabled(done && canManagePacks)
         closeDownloadButton.setEnabled(!busy)
         downloadProgress.setEnabled(busy)
-        downloadStatusText.setEnabled(inlineStatus || showStatus && !chooseCopy.isEnabled)
+        downloadStatusText.setEnabled(inlineStatus || showStatus && (!selectCopy || done))
         if (inlineStatus) {
             downloadStatusWidth = actions.statusWidth
             downloadStatusText.left(downloadInnerLeft + 54).right(downloadInnerLeft + actions.statusInset)
                 .bottom(14).color(style.accent)
         } else {
-            downloadStatusText.left(downloadInnerLeft).right(downloadInnerLeft).bottom(43).color(style.textPrimary)
+            downloadStatusText.left(downloadInnerLeft).right(downloadInnerLeft).bottom(if (selectCopy && done) 67 else 43).color(style.textPrimary)
         }
-        downloadChangelogList.height(layout.notesHeight(showStatus))
+        downloadChangelogList.height(layout.notesHeight(showStatus || selectCopy, showStatus && done && selectCopy))
         downloadPanel.size(layout.dialogWidth, layout.dialogHeight)
         if (downloadPanel.isOpen) downloadPanel.scheduleResize()
     }

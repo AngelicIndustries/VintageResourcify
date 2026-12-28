@@ -53,6 +53,7 @@ import industries.angelic.vintageresourcify.util.ResourcifySounds
 import industries.angelic.vintageresourcify.util.ShaderGuiHelper
 import industries.angelic.vintageresourcify.util.UrlOpener
 import industries.angelic.vintageresourcify.util.localize
+import industries.angelic.vintageresourcify.util.supplyAsync
 import java.io.File
 import java.net.URL
 import java.security.MessageDigest
@@ -100,9 +101,11 @@ object PackScreensAddition {
     private var pendingMatch: PackSourceLookup.Match? = null
     private var lookupStatus = ""
     private var lookingUp = false
+    private var pickingPack = false
     private var settingsBrowser: URL? = null
     private var settingsCheckAny = false
     private var settingsOneTime = false
+    private var changeRequestToken = 0
     private var changeText = ""
     private var wrappedText = ""
     private var changeWidth = 0
@@ -132,7 +135,9 @@ object PackScreensAddition {
     @Volatile private var settingsTab = SettingsTab.UPDATES
     @Volatile private var settingsTrackOptions: List<String?> = listOf(null)
     @Volatile private var settingsTrackNames: Map<String, String> = emptyMap()
-    @Volatile private var settingsDropdownOpen = false
+    // Keep rows under the pointer stable if the provider finishes loading while the menu is open.
+    private var openTrackOptions: List<String?>? = null
+    private val settingsDropdownOpen get() = openTrackOptions != null
     private val settingsDropdownScroll = PopupScroll(3)
     private val settingsIgnoredScroll = PopupScroll()
     @Volatile private var settingsRequestToken = 0
@@ -149,6 +154,10 @@ object PackScreensAddition {
     private val autoCheckedScreens = Collections.newSetFromMap(WeakHashMap<Any, Boolean>())
     private val updateLock = Any()
     private val updateEntries = mutableListOf<UpdateEntry>()
+    // A single-pack check may finish while the older folder scan is still awaiting another provider.
+    private val refreshedDuringScan = mutableSetOf<File>()
+    private val updateOrder = compareBy<UpdateEntry> { it.disposition.sortOrder }
+        .thenBy { it.oldFile.name.lowercase(Locale.ROOT) }
 
     /** Existing updater surface, without the old stock-screen toolbar. */
     fun renderExternalPackPopups(screen: GuiScreen) {
@@ -159,7 +168,7 @@ object PackScreensAddition {
         if (Config.instance.autoUpdateChecks) autoCheckIfFirstSeen(screen, type, folder)
         val (x, y) = scaledMousePosition(screen)
         when {
-            directUpdateOpen -> drawDirectUpdatePopup(screen)
+            directUpdateOpen && matchesDirectUpdate(type, folder) -> drawDirectUpdatePopup(screen)
             updatePanelOpen -> drawUpdatePanel(type, folder, screen, x, y)
             packSettingsOpen -> drawPackSettings(screen, x, y)
             else -> drawToast(30)
@@ -316,7 +325,7 @@ object PackScreensAddition {
     }
 
     private fun activeScroll(): PopupScroll? = when {
-        PackDropOverlay.isOpen() || directUpdateOpen -> null
+        PackDropOverlay.isOpen() || directUpdateVisible() -> null
         packSettingsOpen && settingsDropdownOpen -> settingsDropdownScroll
         packSettingsOpen && settingsTab == SettingsTab.CHANGES -> changeScroll
         packSettingsOpen && settingsTab == SettingsTab.IGNORED -> settingsIgnoredScroll
@@ -341,9 +350,9 @@ object PackScreensAddition {
         activeScroll()?.release()
         when {
             PackDropOverlay.isOpen() -> PackDropOverlay.dismiss()
-            directUpdateOpen -> Unit
+            directUpdateVisible() -> Unit
             packSettingsOpen -> when {
-                settingsDropdownOpen -> settingsDropdownOpen = false
+                settingsDropdownOpen -> openTrackOptions = null
                 settingsTab == SettingsTab.CHANGES -> settingsTab = SettingsTab.UPDATES
                 !settingsUpdating -> closePackSettings()
             }
@@ -371,7 +380,12 @@ object PackScreensAddition {
             (directUpdateOpen && matchesDirectUpdate(type, folder))
     }
 
-    fun hasOpenPopup(): Boolean = PackDropOverlay.isOpen() || updatePanelOpen || packSettingsOpen || directUpdateOpen
+    private fun directUpdateVisible(): Boolean {
+        if (!directUpdateOpen || !isPanelVisibleOnCurrentScreen()) return false
+        return matchesDirectUpdate(panelType ?: return false, panelFolder ?: return false)
+    }
+
+    fun hasOpenPopup(): Boolean = PackDropOverlay.isOpen() || updatePanelOpen || packSettingsOpen || directUpdateVisible()
 
     /**
      * Routes input to the currently visible modal without depending on the
@@ -380,7 +394,7 @@ object PackScreensAddition {
     fun onOpenPopupClick(mouseX: Int, mouseY: Int, button: Int): Boolean {
         if (!hasOpenPopup()) return false
         if (button == 3) return onKeyTyped(Keyboard.KEY_ESCAPE)
-        if (button != 0 || directUpdateOpen || PackDropOverlay.isOpen()) return true
+        if (button != 0 || directUpdateVisible() || PackDropOverlay.isOpen()) return true
         if (activeScroll()?.press(mouseX, mouseY) == true) return true
         if (packSettingsOpen) return handlePackSettingsClick(mouseX, mouseY)
         if (updatePanelOpen) {
@@ -394,11 +408,10 @@ object PackScreensAddition {
     fun openPackSettings(folder: File, file: File, type: ProjectType) = showSettings(folder, file, type)
 
     private fun showSettings(folder: File, file: File, type: ProjectType, completed: Boolean = false) {
-        if (settingsUpdating || updateInProgress) return
+        if (settingsUpdating || updateInProgress || directUpdateOpen) return
         val entry = LocalIndex.forFolder(folder).lookupByFileName(file) ?: return
         settingsReturnToPanel = updatePanelOpen
         updatePanelOpen = false
-        directUpdateOpen = false
         packSettingsOpen = true
         settingsType = type
         settingsFolder = safeCanonical(folder)
@@ -408,7 +421,7 @@ object PackScreensAddition {
         settingsOneTime = false
         settingsCandidate = null
         settingsTab = SettingsTab.UPDATES
-        settingsDropdownOpen = false
+        openTrackOptions = null
         settingsDropdownScroll.reset()
         settingsIgnoredScroll.reset()
         val cached = entriesSnapshot().firstOrNull { sameFile(it.oldFile, file) && it.localEntry == entry && it.status != UpdateStatus.UPDATED }
@@ -457,6 +470,7 @@ object PackScreensAddition {
             openPackSettings(folder, file, type)
             return
         }
+        val token = checkGeneration
         directUpdateOpen = true
         directUpdateType = type
         directUpdateFolder = safeCanonical(folder)
@@ -469,7 +483,7 @@ object PackScreensAddition {
             runClientSync {
                 entry.status = result
                 directUpdateOpen = false
-                if (panelType != type || !matchesDirectUpdate(type, panelFolder ?: return@runClientSync)) return@runClientSync
+                if (token != checkGeneration || !isPanelVisibleOnCurrentScreen()) return@runClientSync
                 if (result == UpdateStatus.UPDATED) {
                     removeCachedCandidate(file)
                     ResourcifySounds.downloadComplete()
@@ -526,31 +540,29 @@ object PackScreensAddition {
     }
 
     private fun pickAndCopyPackFile(type: ProjectType, folder: File) {
+        if (pickingPack) return
+        pickingPack = true
+        val parent = Minecraft.getMinecraft().currentScreen
         showToast(localize("resourcify.pack.select_zip"), durationMs = 4_000)
-        Thread({
-            val result = try {
-                FileUtil.pickFile(localize("resourcify.pack.select_zip_title"), FileUtil.getDefaultFileSelectionDirectory(), "zip")
-            } catch (e: Throwable) {
-                VintageResourcify.LOG.warn("File picker failed", e)
-                showToast(localize("resourcify.pack.file_picker_failed"), durationMs = 5_000)
-                return@Thread
-            }
-            when (result.status) {
-                FileUtil.FilePickerResult.Status.SELECTED -> {
-                    val source = result.file
-                    if (source == null) {
-                        showToast(localize("resourcify.pack.no_file_selected"), durationMs = 4_000)
-                        return@Thread
+        supplyAsync {
+            FileUtil.pickFile(localize("resourcify.pack.select_zip_title"), FileUtil.getDefaultFileSelectionDirectory(), "zip")
+        }.whenComplete { result, error ->
+            runClientSync {
+                pickingPack = false
+                if (error != null) VintageResourcify.LOG.warn("File picker failed", error)
+                if (Minecraft.getMinecraft().currentScreen !== parent || !matchesPanel(type, folder)) return@runClientSync
+                when (result?.status) {
+                    FileUtil.FilePickerResult.Status.SELECTED -> {
+                        val source = result.file
+                        if (source == null) showToast(localize("resourcify.pack.no_file_selected"), durationMs = 4_000)
+                        else importPackFile(type, folder, source)
                     }
-                    importPackFile(type, folder, source)
+                    FileUtil.FilePickerResult.Status.CANCELLED ->
+                        showToast(localize("resourcify.pack.import_cancelled"), durationMs = 3_000)
+                    else -> showToast(localize("resourcify.pack.file_picker_failed"), durationMs = 6_000)
                 }
-                FileUtil.FilePickerResult.Status.CANCELLED ->
-                    showToast(localize("resourcify.pack.import_cancelled"), durationMs = 3_000)
-                FileUtil.FilePickerResult.Status.UNAVAILABLE,
-                FileUtil.FilePickerResult.Status.ERROR ->
-                    showToast(localize("resourcify.pack.file_picker_failed"), durationMs = 6_000)
             }
-        }, "Resourcify-PackFilePicker").apply { isDaemon = true }.start()
+        }
     }
 
     fun importPackFile(type: ProjectType, folder: File, source: File) = importPackFiles(type, folder, listOf(source))
@@ -586,7 +598,7 @@ object PackScreensAddition {
                 }
             }
             runClientSync {
-                if (panelType != type) return@runClientSync
+                if (!matchesPanel(type, folder) || !isPanelVisibleOnCurrentScreen()) return@runClientSync
                 if (imported > 0) {
                     lastScan = lastScan?.let { it.copy(unmanaged = it.unmanaged + imported) }
                     playImportChime()
@@ -666,6 +678,7 @@ object PackScreensAddition {
         lastScan = null
         synchronized(updateLock) {
             updateEntries.clear()
+            refreshedDuringScan.clear()
             updateScroll.reset()
         }
         updateStatusText = localize("resourcify.updates.checking")
@@ -685,8 +698,12 @@ object PackScreensAddition {
                     return@runClientSync
                 }
                 synchronized(updateLock) {
-                    updateEntries.clear()
-                    updateEntries.addAll(scan.entries.filter { LocalIndex.forFolder(it.folder).lookupByFileName(it.oldFile) == it.localEntry })
+                    scan.entries.filterTo(updateEntries) {
+                        (refreshedDuringScan.isEmpty() || safeCanonical(it.oldFile) !in refreshedDuringScan) &&
+                            LocalIndex.forFolder(it.folder).lookupByFileName(it.oldFile) == it.localEntry
+                    }
+                    if (refreshedDuringScan.isNotEmpty()) updateEntries.sortWith(updateOrder)
+                    refreshedDuringScan.clear()
                 }
                 refreshCachedUpdateStatus()
                 val chimeGroup = updateChimeGroup(type)
@@ -773,8 +790,7 @@ object PackScreensAddition {
                 results.add(UpdateEntry(trackedPack.folder, file, version, localEntry, disposition))
             }
         }
-        return Scan(results.sortedWith(compareBy<UpdateEntry> { it.disposition.sortOrder }
-            .thenBy { it.oldFile.name.lowercase(Locale.ROOT) }), tracked.size, missing, unmanaged, ignoredCount)
+        return Scan(results.sortedWith(updateOrder), tracked.size, missing, unmanaged, ignoredCount)
     }
 
     private enum class Issue { FAILED, UNKNOWN, NO_BUILD, DISABLED }
@@ -835,18 +851,20 @@ object PackScreensAddition {
         }
         Thread({
             val track = entry.updateTrack.takeUnless { allVersions }
-            val map = try {
-                service.getUpdates(listOf(file), type, track).join()
+            val (candidate, issue) = try {
+                val map = service.getUpdates(listOf(file), type, track).join()
+                val response = map.entries.firstOrNull { sameFile(it.key, file) }
+                if (response == null || response.value?.let { it.getProjectId() != entry.projectId } == true)
+                    null to issueFor(map, file, entry)
+                else response.value?.takeIf { isNewerThanInstalled(it, entry) } to null
             } catch (e: Throwable) {
                 VintageResourcify.LOG.warn("Could not check updates for {}", file, e)
-                null
+                null to Issue.FAILED
             }
-            val response = map?.entries?.firstOrNull { sameFile(it.key, file) }
-            val candidate = response?.value?.takeIf { it.getProjectId() == entry.projectId && isNewerThanInstalled(it, entry) }
             runClientSync {
                 if (token != settingsRequestToken || !packSettingsOpen) return@runClientSync
-                val issue = if (response == null || response.value?.let { it.getProjectId() != entry.projectId } == true)
-                    issueFor(map, file, entry) else null
+                // The user can restore ignored versions while this request is in flight.
+                val current = settingsEntry ?: return@runClientSync
                 settingsFailed = issue == Issue.FAILED
                 settingsCheckAny = issue == Issue.NO_BUILD && track != null
                 settingsCandidate = candidate
@@ -854,10 +872,10 @@ object PackScreensAddition {
                 settingsStatus = when {
                     issue != null -> issueLabel(issue, entry, track)
                     candidate == null -> localize("resourcify.pack_settings.up_to_date")
-                    isCandidateIgnored(entry, candidate) -> localize("resourcify.pack_updates.ignored")
+                    isCandidateIgnored(current, candidate) -> localize("resourcify.pack_updates.ignored")
                     else -> localize("resourcify.pack_settings.update_available")
                 }
-                if (!allVersions) syncCachedCandidate(file, entry, candidate, issue)
+                if (!allVersions) syncCachedCandidate(file, current, candidate, issue)
             }
         }, "Resourcify-PackSettings").apply { isDaemon = true }.start()
     }
@@ -868,12 +886,15 @@ object PackScreensAddition {
         settingsTrackOptions = versionOptions(known, current)
         settingsTrackNames = emptyMap()
         val service = ServiceRegistry.getServiceById(entry.platform)?.takeIf { it.isProjectTypeSupported(type) } ?: return
-        service.getMinecraftVersions().exceptionally { emptyMap() }.thenAccept { versionNames ->
+        supplyAsync { service.getMinecraftVersions() }.thenCompose { it }.thenAccept { versionNames ->
             runClientSync {
                 if (token != settingsRequestToken || !packSettingsOpen) return@runClientSync
                 settingsTrackNames = versionNames
                 settingsTrackOptions = versionOptions(versionNames.keys + known, current)
             }
+        }.exceptionally {
+            VintageResourcify.LOG.warn("Could not load Minecraft versions for {}", entry.platform, it)
+            null
         }
     }
 
@@ -881,7 +902,7 @@ object PackScreensAddition {
         if (settingsReturnToPanel && settingsType == panelType && isPanelVisibleOnCurrentScreen()) updatePanelOpen = true
         settingsReturnToPanel = false
         packSettingsOpen = false
-        settingsDropdownOpen = false
+        openTrackOptions = null
         settingsRequestToken++
     }
 
@@ -1075,17 +1096,18 @@ object PackScreensAddition {
     }
 
     private fun drawSettingsTrackDropdown(layout: SettingsLayout, mouseX: Int, mouseY: Int, style: ResourcifyStyle.Palette) {
-        val count = minOf(layout.menuRows, settingsTrackOptions.size)
+        val options = openTrackOptions ?: return
+        val count = minOf(layout.menuRows, options.size)
         val height = count * OPTION_HEIGHT
         val left = layout.trackX + 2
         val top = layout.menuY + 2
         val right = layout.trackX + layout.trackW - 2
-        settingsDropdownScroll.layout(right, top, height, settingsTrackOptions.size, count)
+        settingsDropdownScroll.layout(right, top, height, options.size, count)
         Gui.drawRect(left - 2, top - 2, right + 2, top + height + 2, style.popup)
         Gui.drawRect(left, top, right, top + height, style.panelRaised)
         drawScrollBar(settingsDropdownScroll, mouseX, mouseY)
         val width = right - left - settingsDropdownScroll.inset
-        settingsTrackOptions.drop(settingsDropdownScroll.offset).take(count).forEachIndexed { index, track ->
+        options.drop(settingsDropdownScroll.offset).take(count).forEachIndexed { index, track ->
             val y = top + index * OPTION_HEIGHT
             val label = trackDisplayName(track)
             val hovered = isInside(mouseX, mouseY, left, y, width, OPTION_HEIGHT)
@@ -1104,14 +1126,14 @@ object PackScreensAddition {
             return true
         }
 
-        if (settingsDropdownOpen) {
-            settingsDropdownOpen = false
-            val height = minOf(layout.menuRows, settingsTrackOptions.size) * OPTION_HEIGHT
+        openTrackOptions?.let { options ->
+            openTrackOptions = null
+            val height = minOf(layout.menuRows, options.size) * OPTION_HEIGHT
             val top = layout.menuY + 2
             if (!isInside(mouseX, mouseY, layout.trackX + 2, top, layout.trackW - 4 - settingsDropdownScroll.inset, height)) return true
             val index = settingsDropdownScroll.offset + (mouseY - top) / OPTION_HEIGHT
-            if (index !in settingsTrackOptions.indices) return true
-            val track = settingsTrackOptions[index]
+            if (index !in options.indices) return true
+            val track = options[index]
             playDefaultButtonSound()
             if (track == settingsEntry?.updateTrack && !settingsOneTime) return true
             val file = settingsFile ?: return true
@@ -1126,7 +1148,7 @@ object PackScreensAddition {
         if (!settingsLoading && !settingsUpdating &&
             isInside(mouseX, mouseY, layout.trackX, layout.trackY, layout.trackW, TEXT_BUTTON_HEIGHT)) {
             playDefaultButtonSound()
-            settingsDropdownOpen = true
+            openTrackOptions = settingsTrackOptions
             val selected = settingsTrackOptions.indexOf(settingsEntry?.updateTrack).coerceAtLeast(0)
             settingsDropdownScroll.reset(selected - layout.menuRows / 2)
             return true
@@ -1224,9 +1246,10 @@ object PackScreensAddition {
         changeScroll.reset()
         changeText = localize("resourcify.project.loading_changelog")
         val token = settingsRequestToken
-        CompletableFuture.supplyAsync { version.getChangeLog().join() }.whenComplete { text, error ->
+        val request = ++changeRequestToken
+        supplyAsync { version.getChangeLog() }.thenCompose { it }.whenComplete { text, error ->
             runClientSync {
-                if (token != settingsRequestToken || settingsCandidate !== version) return@runClientSync
+                if (token != settingsRequestToken || request != changeRequestToken || settingsCandidate !== version) return@runClientSync
                 val title = localize("resourcify.pack.change_title", version.getVersionNumber() ?: version.getName())
                 changeText = title + "\n\n" + when {
                     error != null -> localize("resourcify.project.failed_changelog")
@@ -1282,14 +1305,14 @@ object PackScreensAddition {
 
     private fun syncCachedCandidate(file: File, localEntry: LocalIndex.Entry, candidate: IVersion?, issue: Issue? = null) {
         synchronized(updateLock) {
+            if (checkInProgress) refreshedDuringScan.add(safeCanonical(file))
             updateEntries.removeAll { sameFile(it.oldFile, file) }
             if (issue != null || (candidate != null && !isCandidateIgnored(localEntry, candidate) && isNewerThanInstalled(candidate, localEntry))) {
                 val disposition = if (issue != null) UpdateDisposition.PROBLEM
                     else disposition(settingsType ?: return, checkNotNull(candidate), localEntry)
                 val packFolder = settingsFolder ?: PackHostCompat.owner(file) ?: file.parentFile ?: return@synchronized
                 updateEntries.add(UpdateEntry(packFolder, file, candidate, localEntry, disposition, issue = issue))
-                updateEntries.sortWith(compareBy<UpdateEntry> { it.disposition.sortOrder }
-                    .thenBy { it.oldFile.name.lowercase(Locale.ROOT) })
+                updateEntries.sortWith(updateOrder)
             }
         }
         refreshCachedUpdateStatus()
@@ -1650,9 +1673,8 @@ object PackScreensAddition {
                 playDefaultButtonSound()
                 updateCancelRequested = true
                 updateStatusText = localize("resourcify.pack_updates.cancelling")
-                currentDownloadUrl?.let { DownloadManager.cancelDownload(it) }
                 activeResolution?.cancel(false)
-                activeDownload?.cancel(false)
+                activeDownload?.let { DownloadManager.cancelDownload(it) }
             }
             return true
         }
@@ -1773,7 +1795,7 @@ object PackScreensAddition {
                     else -> localize("resourcify.pack_updates.result.many", updated)
                 }
                 if (updated > 0) ResourcifySounds.downloadComplete()
-                attempted.singleOrNull()?.takeIf { it.status == UpdateStatus.BROWSER }?.let {
+                attempted.singleOrNull()?.takeIf { it.status == UpdateStatus.BROWSER && updatePanelOpen && isPanelVisibleOnCurrentScreen() }?.let {
                     openPackSettings(it.folder, it.oldFile, type)
                 }
             }
@@ -1831,7 +1853,7 @@ object PackScreensAddition {
                 currentDownloadUrl = resolved.url
                 val future = DownloadManager.downloadResolved(platformId, stage, resolved)
                 activeDownload = future
-                if (updateCancelRequested) DownloadManager.cancelDownload(resolved.url)
+                if (updateCancelRequested) DownloadManager.cancelDownload(future)
                 when (future.get()) {
                     DownloadResult.CANCELLED -> return UpdateStatus.CANCELLED
                     DownloadResult.SUCCESS -> Unit

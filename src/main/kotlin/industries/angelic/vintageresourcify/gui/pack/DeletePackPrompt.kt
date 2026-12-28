@@ -12,6 +12,7 @@ import industries.angelic.vintageresourcify.gui.ResourcifyStyle
 import industries.angelic.vintageresourcify.gui.sodiumButton
 import industries.angelic.vintageresourcify.gui.sodiumSurface
 import industries.angelic.vintageresourcify.util.LocalIndex
+import industries.angelic.vintageresourcify.util.PackHostCompat
 import industries.angelic.vintageresourcify.util.ResourcifySounds
 import industries.angelic.vintageresourcify.util.localize
 import net.minecraft.client.Minecraft
@@ -30,6 +31,7 @@ internal class DeletePackPrompt(parent: ModularPanel? = null) {
         override fun closeOnOutOfBoundsClick() = true
     }
     private var file: File? = null
+    private var displayName = ""
     private var warningText = ""
     private var confirm: (() -> Unit)? = null
     private var warning: ISound? = null
@@ -37,9 +39,10 @@ internal class DeletePackPrompt(parent: ModularPanel? = null) {
     init {
         val style = ResourcifyStyle.palette
         val filename = TextWidget(IKey.dynamic {
-            val name = file?.name.orEmpty()
+            val name = displayName
             val font = Minecraft.getMinecraft().fontRenderer
-            if (font.getStringWidth(name) <= 270) name else font.trimStringToWidth(name, 256) + "..."
+            if (font.getStringWidth(name) <= 270) name
+            else font.trimStringToWidth(name, 128) + "..." + font.trimStringToWidth(name, 128, true)
         }).left(10).right(10).top(27).height(12).color(style.textPrimary)
         filename.tooltip().addLine(IKey.dynamic { file?.absolutePath.orEmpty() })
         panel.size(294, 102).sodiumSurface(style.panelRaised)
@@ -76,7 +79,7 @@ internal class DeletePackPrompt(parent: ModularPanel? = null) {
     fun show(
         folder: File,
         target: File,
-        shader: Boolean? = null,
+        shader: Boolean,
         entry: LocalIndex.Entry? = LocalIndex.forFolder(folder).lookupByFileName(target),
         onResult: (Boolean) -> Unit,
     ) {
@@ -90,6 +93,7 @@ internal class DeletePackPrompt(parent: ModularPanel? = null) {
         val modified = target.lastModified()
         val size = target.length()
         file = target
+        displayName = if (shader) "${target.parentFile.name}/${target.name}" else PackHostCompat.stableName(target)
         confirm = {
             confirm = null
             stopWarning()

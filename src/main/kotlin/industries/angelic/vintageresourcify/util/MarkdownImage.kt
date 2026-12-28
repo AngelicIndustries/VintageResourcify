@@ -24,17 +24,12 @@ import com.cleanroommc.modularui.widget.Widget
 import com.cleanroommc.modularui.widget.WidgetTree
 import industries.angelic.vintageresourcify.VintageResourcify
 import net.minecraft.client.Minecraft
-import net.minecraft.client.gui.Gui
 import net.minecraft.client.gui.ScaledResolution
-import net.minecraft.client.renderer.texture.DynamicTexture
-import net.minecraft.client.renderer.texture.TextureUtil
-import org.lwjgl.opengl.GL11
-import java.awt.image.BufferedImage
 import java.net.URL
 
 /**
  * Block-level markdown image. Async-fetches the URL through [NetworkUtil] on
- * the first call to [draw], registers the result as a vanilla DynamicTexture,
+ * the first call to [draw], uploads a widget-owned texture,
  * and renders it scaled to the widget's width.
  *
  * Sized lazily: when the image arrives, we resize ourselves to a height that
@@ -43,7 +38,7 @@ import java.net.URL
  */
 class MarkdownImage(
     private val url: URL,
-    private val maxWidth: Int,
+    maxWidth: Int,
     private val linkUrl: String? = null,
     private val requestedWidth: Int? = null,
     private val requestedHeight: Int? = null,
@@ -51,21 +46,16 @@ class MarkdownImage(
     private val color: Int = 0xffffff,
 ) : Widget<MarkdownImage>(), Interactable {
 
-    private var requested = false
-    private var texture: DynamicTexture? = null
-    private var imgW = 0
-    private var imgH = 0
-    private var failed = false
+    private val maxWidth = maxWidth.coerceAtLeast(1)
+    private val image = RemoteImage(this, ImageSize.MARKDOWN)
+    private var drawWidth = 0
 
     init {
-        val fixedWidth = requestedWidth?.coerceIn(1, maxWidth)
+        val fixedWidth = requestedWidth?.coerceIn(1, this.maxWidth)
         if (fixedWidth != null) {
             width(fixedWidth)
         } else {
             widthRel(1f)
-        }
-        if (requestedHeight != null && requestedHeight > 0) {
-            height(scaleRequestedHeight(fixedWidth))
         }
         if (linkUrl != null) {
             tooltip().addLine(linkUrl)
@@ -93,124 +83,45 @@ class MarkdownImage(
     }
 
     override fun getDefaultHeight(): Int {
-        if (failed) return 12
-        requestedHeight?.let { height ->
-            if (height > 0) return scaleRequestedHeight(requestedWidth?.coerceIn(1, maxWidth))
+        if (image.failed) return 12
+        if (image.width > 0) {
+            val mc = Minecraft.getMinecraft()
+            val scale = ScaledResolution(mc, mc.displayWidth, mc.displayHeight).scaleFactor.coerceAtLeast(1)
+            val natural = (image.width + scale - 1) / scale
+            drawWidth = (requestedWidth ?: natural).coerceIn(1, maxWidth)
         }
-        if (imgW <= 0 || imgH <= 0) return 32
-        return scaledHeightFor(targetWidth(imgW), imgW, imgH)
+        // A broken height hint or a 1px wide spacer should never yield a
+        // millions-of-pixels-high scroll region.
+        val height = requestedHeight?.takeIf { it > 0 }
+        val width = requestedWidth?.takeIf { it > 0 }
+        return when {
+            height != null && width != null -> (height.toLong() * minOf(width, maxWidth) / width).toInt()
+            height != null -> height
+            image.width > 0 -> (image.height.toLong() * drawWidth / image.width).coerceAtMost(4096).toInt()
+            else -> 32
+        }.coerceIn(8, 4096)
+    }
+
+    private fun resizeImage() {
+        // Update the list's culling bounds as soon as the placeholder height
+        // changes. Fixed-size badges need no full panel layout.
+        if (defaultHeight != area.height && panel.isValid) {
+            WidgetTree.resizeInternal(panel.resizer(), false)
+        }
     }
 
     override fun draw(context: ModularGuiContext, widgetTheme: WidgetThemeEntry<*>) {
-        ensureRequested()
-        if (failed) {
+        image.request(url, ::resizeImage)
+        if (image.failed) {
             val font = Minecraft.getMinecraft().fontRenderer
             font.drawString(font.trimStringToWidth(alt, area.width), 0, 0, color)
             return
         }
-        val rl = texture ?: return
-        val w = imgW
-        val h = imgH
-        if (w <= 0 || h <= 0) return
-        val drawW = targetWidth(w)
-        val drawH = requestedHeight
-            ?.takeIf { it > 0 }
-            ?.let { scaleRequestedHeight(drawW) }
-            ?: scaledHeightFor(drawW, w, h)
-        // See AsyncIcon: Gui.func_152125_a doesn't set up textures/blend
-        // itself, so set them up defensively or first-in-frame images render
-        // as solid white quads.
-        GL11.glEnable(GL11.GL_TEXTURE_2D)
-        GL11.glEnable(GL11.GL_BLEND)
-        GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA)
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, rl.glTextureId)
-        GL11.glColor4f(1f, 1f, 1f, 1f)
-        Gui.func_152125_a(0, 0, 0f, 0f, w, h, drawW, drawH, w.toFloat(), h.toFloat())
+        image.draw(0, 0, drawWidth, area.height)
     }
-
-    private fun targetWidth(naturalWidth: Int): Int {
-        val hinted = requestedWidth?.takeIf { it > 0 } ?: imagePixelsToGuiUnits(naturalWidth)
-        return hinted.coerceAtMost(maxWidth).coerceAtLeast(1)
-    }
-
-    private fun imagePixelsToGuiUnits(pixels: Int): Int {
-        val mc = Minecraft.getMinecraft()
-        val scale = ScaledResolution(mc, mc.displayWidth, mc.displayHeight).scaleFactor.coerceAtLeast(1)
-        return ((pixels + scale - 1) / scale).coerceAtLeast(1)
-    }
-
-    private fun scaledHeightFor(targetWidth: Int, naturalWidth: Int, naturalHeight: Int): Int {
-        if (naturalWidth <= 0 || naturalHeight <= 0) return 32
-        return (naturalHeight.toFloat() * targetWidth / naturalWidth).toInt().coerceAtLeast(8)
-    }
-
-    private fun scaleRequestedHeight(widthAfterClamp: Int?): Int {
-        val height = requestedHeight?.takeIf { it > 0 } ?: return 32
-        val width = requestedWidth?.takeIf { it > 0 } ?: return height.coerceAtLeast(8)
-        val actualWidth = widthAfterClamp ?: width.coerceAtMost(maxWidth)
-        return (height.toFloat() * actualWidth / width).toInt().coerceAtLeast(8)
-    }
-
-    private fun ensureRequested() {
-        if (requested) return
-        requested = true
-        try {
-            // Skip the wsrv.nl resize proxy. Same issue as AsyncIcon: certain
-            // PNGs (e.g. some imgur uploads) come back from the resize proxy
-            // with broken pixel data and render blank. Fetching the original
-            // is more reliable; we downscale at GL draw time.
-            val request = generation
-            url.getImageAsync().whenComplete { img, _ ->
-                Minecraft.getMinecraft().func_152344_a {
-                    if (isValid && generation == request) {
-                        if (img != null) adoptImage(img) else {
-                            failed = true
-                            scheduleResize()
-                        }
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            VintageResourcify.LOG.warn("Failed to load markdown image {}", url, e)
-            failed = true
-        }
-    }
-
-    private fun adoptImage(img: BufferedImage) {
-        try {
-            texture = DynamicTexture(img)
-            imgW = img.width
-            imgH = img.height
-            // Trigger an immediate relayout. Without this, MUI2 keeps using
-            // the placeholder 32px height for this widget's area, which causes
-            // scroll culling to drop the image as soon as its actual painted
-            // pixels extend beyond the cached area (i.e. shortly after scroll
-            // starts moving it out of view).
-            //
-            // Guard against the user navigating away before the image arrives:
-            // touching getPanel().resizer() on a disposed panel corrupts
-            // MUI2's state and breaks subsequent screen swaps. isValid()
-            // returns false once the widget has been removed from its tree.
-            if (isValid()) {
-                val root = getPanel()
-                if (root != null && root.isValid) {
-                    WidgetTree.resizeInternal(root.resizer(), false)
-                }
-            }
-        } catch (e: Exception) {
-            VintageResourcify.LOG.warn("Failed to register texture for {}", url, e)
-            failed = true
-        }
-    }
-
-    private var generation = 0
 
     override fun dispose() {
-        generation++
-        texture?.let { TextureUtil.deleteTexture(it.glTextureId) }
-        texture = null
-        requested = false
-        failed = false
+        image.clear()
         super.dispose()
     }
 }

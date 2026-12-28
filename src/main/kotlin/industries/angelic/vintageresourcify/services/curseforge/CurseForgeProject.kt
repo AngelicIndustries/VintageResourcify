@@ -62,7 +62,7 @@ data class CurseForgeProject(
     override fun getBannerUrl(): URL? = screenshots.firstOrNull()?.getThumbnailUrlIfEnabled()
 
     override fun getDescription(): CompletableFuture<String> {
-        return descriptionRequest ?: supplyAsync {
+        return descriptionRequest?.takeUnless { it.isCompletedExceptionally } ?: supplyAsync {
             service().fetchDescription(this) ?: error("Failed to fetch description.")
         }.apply { descriptionRequest = this }
     }
