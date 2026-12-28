@@ -7,6 +7,7 @@ import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 
@@ -21,6 +22,8 @@ import industries.angelic.vintageresourcify.services.IService;
 import industries.angelic.vintageresourcify.services.IVersion;
 import industries.angelic.vintageresourcify.services.ProjectType;
 import industries.angelic.vintageresourcify.services.ServiceRegistry;
+import industries.angelic.vintageresourcify.services.UpdateResults;
+import industries.angelic.vintageresourcify.services.modrinth.ModrinthApiService;
 
 public class ModrinthProviderTest {
 
@@ -56,6 +59,8 @@ public class ModrinthProviderTest {
                     return "[{\"id\":\"dep\",\"slug\":\"dependency\",\"project_type\":\"resourcepack\"}]";
                 }
                 return "[{\"id\":\"p\",\"slug\":\"pack\",\"project_type\":\"resourcepack\"}]";
+            case "/api/v2/version_files":
+                return "{\"da39a3ee5e6b4b0d3255bfef95601890afd80709\":" + VERSION + "}";
             case "/api/v2/version_files/update":
                 return "{\"a9993e364706816aba3e25717850c26c9cd0d89d\":" + VERSION + "}";
             default:
@@ -138,6 +143,29 @@ public class ModrinthProviderTest {
         assertEquals(
             RegistrationResult.DUPLICATE_ID,
             ProviderApi.registerModrinth("compatible_test", "Duplicate", API, SITE));
+    }
+
+    @Test
+    public void filteredUpdatesDistinguishCopiesMissingBuildsAndUnknownFiles() throws Exception {
+        IService service = new ModrinthApiService("Test", API, SITE, "test");
+        File first = temporary.newFile("original.zip");
+        File second = temporary.newFile("renamed.zip");
+        File missing = temporary.newFile("no-build.zip");
+        File unknown = temporary.newFile("unknown.zip");
+        Files.write(first.toPath(), "abc".getBytes(StandardCharsets.UTF_8));
+        Files.write(second.toPath(), Files.readAllBytes(first.toPath()));
+        Files.write(unknown.toPath(), "unknown".getBytes(StandardCharsets.UTF_8));
+        UpdateResults results = (UpdateResults) service
+            .getUpdates(Arrays.asList(first, second, missing, unknown), ProjectType.RESOURCE_PACK, "1.7.10")
+            .get(5, TimeUnit.SECONDS);
+        assertEquals(2, results.size());
+        assertNotNull(results.get(first));
+        assertSame(results.get(first), results.get(second));
+        assertEquals(Collections.singletonMap(missing, "p"), results.getUnmatchedProjects());
+        assertFalse(results.containsKey(unknown));
+        assertTrue(
+            results.getFailed()
+                .isEmpty());
     }
 
     @Test

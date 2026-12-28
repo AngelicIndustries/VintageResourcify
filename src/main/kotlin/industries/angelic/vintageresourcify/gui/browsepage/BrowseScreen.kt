@@ -23,6 +23,7 @@ import com.cleanroommc.modularui.api.layout.IViewportStack
 import com.cleanroommc.modularui.api.widget.IWidget
 import com.cleanroommc.modularui.factory.ClientGUI
 import com.cleanroommc.modularui.screen.ModularPanel
+import com.cleanroommc.modularui.screen.ModularScreen
 import com.cleanroommc.modularui.utils.HoveredWidgetList
 import com.cleanroommc.modularui.widgets.ButtonWidget
 import com.cleanroommc.modularui.widgets.ListWidget
@@ -105,7 +106,14 @@ class BrowseScreen(
     initialType: ProjectType,
     initialFolder: File,
     sourceParent: GuiScreen?,
-) : ResourcifyScreen({ _ ->
+) : ResourcifyScreen({ context ->
+    val navigation = context.screen as ResourcifyScreen
+    var versionPopup: IWidget? = null
+    navigation.dismissPopup = {
+        val open = versionPopup?.isEnabled == true
+        if (open) versionPopup?.setEnabled(false)
+        open
+    }
     // Type, service, sort and folder are all "var" because the user can flip
     // between resource packs and shaders via the top tab row without leaving
     // the screen. Cards capture the current type/folder at construction time;
@@ -148,6 +156,9 @@ class BrowseScreen(
     val shownProjects = mutableListOf<IProject>()
     var currentQuery = ""
     var loadMoreBtn: IWidget? = null
+    var autoPage = false
+    var previousScroll = 0
+    var seenRevision = InstalledPackLookup.revision
     // Search-as-you-type debounce. The tick-driven onUpdateListener on the
     // search box compares `searchBox.text` against `lastObservedText` each
     // tick; any diff resets `lastKeystrokeMs`. Once DEBOUNCE_MS of stillness
@@ -174,6 +185,8 @@ class BrowseScreen(
 
     fun loadPage(append: Boolean, restore: Tab? = null) {
         if (append && loadingPage) return
+        autoPage = false
+        if (!append && restore == null) navigation.forward = null
         val request = ++searchGeneration
         val provider = service
         loadingPage = true
@@ -194,7 +207,10 @@ class BrowseScreen(
         } else {
             loadMoreBtn?.let { resultsList.remove(it) }
             loadMoreBtn = null
-            val loadingMore = TextWidget(IKey.str(localize("resourcify.browse.loading_more"))).color(style.textSecondary)
+            // Keep the footer height constant. A shorter placeholder clamps the scroll position
+            // and leaves Retry half off screen if the next request fails.
+            val loadingMore = TextWidget(IKey.str(localize("resourcify.browse.loading_more")))
+                .height(20).margin(0, 0, 0, CARD_GAP).color(style.textSecondary)
             resultsList.child(loadingMore)
             loadMoreBtn = loadingMore
         }
@@ -211,7 +227,7 @@ class BrowseScreen(
             if (!append) resultsList.removeAll()
             else loadMoreBtn?.let { resultsList.remove(it); loadMoreBtn = null }
             if (projects == null) {
-                val retry = SimpleButton().left(0).right(10).height(20).sodiumButton(style)
+                val retry = SimpleButton().left(0).right(10).height(20).margin(0, 0, 0, CARD_GAP).sodiumButton(style)
                     .overlay(IKey.str(localize("resourcify.browse.retry", provider.getName())))
                     .onMousePressed { b -> if (b == 0) { loadPage(append); true } else false }
                 resultsList.child(retry)
@@ -254,6 +270,7 @@ class BrowseScreen(
                     .onMousePressed { b -> if (b == 0) { loadPage(append = true); true } else false }
                 resultsList.child(btn)
                 loadMoreBtn = btn
+                autoPage = true
             }
         }
         if (restore != null && restore.projects.isNotEmpty()) {
@@ -408,6 +425,7 @@ class BrowseScreen(
                     .top(70).left(0).widthRel(1f).height(135)
                     .sodiumSurface(style.popup)
                 popup.setEnabled(false)
+                versionPopup = popup
                 val button = SimpleButton().widthRel(1f).height(14).top(54).left(0)
                     .sodiumButton(style)
                 button.overlay(IKey.dynamic { "${ordered[selectedId()] ?: selectedId()}  v" })
@@ -519,6 +537,7 @@ class BrowseScreen(
         val text = searchBox.text.orEmpty()
         tabs[currentType] = Tab(service, text, currentSort, selectedCategories.toSet(), currentMcVersions,
             if (text == currentQuery) shownProjects.toList() else emptyList(), totalCount, resultsList.scrollArea.scrollY?.scroll ?: 0)
+        navigation.forward = null
         currentType = t
         val tab = tabs[t]
         service = tab?.service ?: ServiceRegistry.getDefaultService(t)
@@ -593,7 +612,19 @@ class BrowseScreen(
     // loadPage(!append), so a fire only happens when the visible text has
     // actually diverged from what was last searched.
     searchBox.onUpdateListener { _ ->
+        val area = resultsList.scrollArea
+        val scroll = area.scrollY
+        val pos = scroll?.scroll ?: 0
         val current = searchBox.text ?: ""
+        if (!loadingPage && current == currentQuery && seenRevision != InstalledPackLookup.revision) {
+            seenRevision = InstalledPackLookup.revision
+            if (shownProjects.isNotEmpty()) loadPage(false, Tab(service, current, currentSort, selectedCategories.toSet(),
+                currentMcVersions, shownProjects.toList(), totalCount, pos))
+        } else if (autoPage && current == currentQuery && scroll != null && pos > previousScroll &&
+            pos + scroll.getVisibleSize(area) + CARD_HEIGHT >= scroll.scrollSize) {
+            loadPage(append = true)
+        }
+        previousScroll = pos
         if (current != lastObservedText) {
             lastObservedText = current
             lastKeystrokeMs = System.currentTimeMillis()
@@ -641,61 +672,42 @@ private fun buildCard(
     style: ResourcifyStyle.Palette,
 ): IWidget {
     val card = SimpleButton()
+    fun openProject() {
+        VintageResourcify.LOG.info(
+            "BrowseScreen card clicked: {} (id={})",
+            project.getName(), project.getId(),
+        )
+        // ClientGUI.open immediately calls displayGuiScreen. Opening from
+        // inside MUI2's mouse dispatch can leave the new wrapper visible
+        // while ClientScreenHandler.currentScreen is invalidated, so do a
+        // real tick defer instead of Minecraft.func_152344_a (which runs
+        // immediately when already on the client thread).
+        val clickedFrom = Minecraft.getMinecraft().currentScreen
+        ClientGuiTasks.runNextClientTick {
+            if (Minecraft.getMinecraft().currentScreen !== clickedFrom) {
+                VintageResourcify.LOG.info(
+                    "Skipping stale project open for {} because current screen changed",
+                    project.getId(),
+                )
+                return@runNextClientTick
+            }
+            try {
+                val newScreen = ProjectScreen(project, type, packsFolder, sourceParent, platformId, initialMcVersion)
+                // Go through MUI2's official entry point so UISettings,
+                // recipe-viewer integration, etc. get wired up. Calling
+                // displayGuiScreen on a hand-constructed wrapper skips
+                // that and crashes on the first mouse press (NEI ghost
+                // ingredient check reads UISettings).
+                ClientGUI.open(newScreen)
+            } catch (t: Throwable) {
+                VintageResourcify.LOG.error("Opening ProjectScreen threw", t)
+            }
+        }
+    }
     val click = { btn: Int ->
         if (btn == 0) {
-            VintageResourcify.LOG.info(
-                "BrowseScreen card clicked: {} (id={})",
-                project.getName(), project.getId(),
-            )
-            // ClientGUI.open immediately calls displayGuiScreen. Opening from
-            // inside MUI2's mouse dispatch can leave the new wrapper visible
-            // while ClientScreenHandler.currentScreen is invalidated, so do a
-            // real tick defer instead of Minecraft.func_152344_a (which runs
-            // immediately when already on the client thread).
-            val clickedFrom = Minecraft.getMinecraft().currentScreen
-            ClientGuiTasks.runNextClientTick {
-                if (Minecraft.getMinecraft().currentScreen !== clickedFrom) {
-                    VintageResourcify.LOG.info(
-                        "Skipping stale project open for {} because current screen changed",
-                        project.getId(),
-                    )
-                    return@runNextClientTick
-                }
-                val mcBefore = Minecraft.getMinecraft().currentScreen
-                val muiBefore = try {
-                    val cls = Class.forName("com.cleanroommc.modularui.screen.ClientScreenHandler")
-                    val f = cls.getDeclaredField("currentScreen")
-                    f.isAccessible = true
-                    f.get(null)
-                } catch (e: Throwable) {
-                    "<reflection failed: ${e.message}>"
-                }
-                VintageResourcify.LOG.info(
-                    "Pre-open mc.currentScreen={}@{} mui.currentScreen={}@{}",
-                    mcBefore?.javaClass?.simpleName,
-                    mcBefore?.let { Integer.toHexString(System.identityHashCode(it)) },
-                    muiBefore?.javaClass?.simpleName,
-                    muiBefore?.let { Integer.toHexString(System.identityHashCode(it)) },
-                )
-                try {
-                    val newScreen = ProjectScreen(project, type, packsFolder, sourceParent, platformId, initialMcVersion)
-                    // Go through MUI2's official entry point so UISettings,
-                    // recipe-viewer integration, etc. get wired up. Calling
-                    // displayGuiScreen on a hand-constructed wrapper skips
-                    // that and crashes on the first mouse press (NEI ghost
-                    // ingredient check reads UISettings).
-                    ClientGUI.open(newScreen)
-                    val mcAfter = Minecraft.getMinecraft().currentScreen
-                    VintageResourcify.LOG.info(
-                        "ClientGUI.open returned cleanly. newProjectScreen={} currentScreen now={}@{}",
-                        Integer.toHexString(System.identityHashCode(newScreen)),
-                        mcAfter?.javaClass?.simpleName,
-                        mcAfter?.let { Integer.toHexString(System.identityHashCode(it)) },
-                    )
-                } catch (t: Throwable) {
-                    VintageResourcify.LOG.error("Opening ProjectScreen threw", t)
-                }
-            }
+            (ModularScreen.getCurrent() as? BrowseScreen)?.forward = ::openProject
+            openProject()
             true
         } else false
     }

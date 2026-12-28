@@ -25,6 +25,7 @@ import industries.angelic.vintageresourcify.services.IService;
 import industries.angelic.vintageresourcify.services.IVersion;
 import industries.angelic.vintageresourcify.services.ProjectType;
 import industries.angelic.vintageresourcify.services.ServiceRegistry;
+import industries.angelic.vintageresourcify.services.UpdateResults;
 import industries.angelic.vintageresourcify.services.curseforge.CurseForgeApiService;
 import industries.angelic.vintageresourcify.util.MurmurHash2;
 
@@ -177,6 +178,38 @@ public class CurseForgeProviderTest {
         assertEquals(
             RegistrationResult.DUPLICATE_ID,
             ProviderApi.registerCurseForge("curseforge_mirror_test", "Duplicate", "https://" + MIRROR_HOST + "/v1"));
+    }
+
+    @Test
+    public void checksEveryCopyAndDistinguishesAnEmptyTrack() throws Exception {
+        IService service = new CurseForgeApiService("Mirror", "https://" + MIRROR_HOST + "/curseforge/v1", "mirror");
+        File first = temporary.newFile("first.zip");
+        File second = temporary.newFile("second.zip");
+        Files.write(first.toPath(), INSTALLED);
+        Files.write(second.toPath(), INSTALLED);
+        UpdateResults updates = (UpdateResults) service
+            .getUpdates(java.util.Arrays.asList(first, second), ProjectType.RESOURCE_PACK, "1.7.10")
+            .get(5, TimeUnit.SECONDS);
+        assertEquals(2, updates.size());
+        assertEquals(
+            "Pack 2",
+            updates.get(first)
+                .getName());
+        assertEquals(
+            "Pack 2",
+            updates.get(second)
+                .getName());
+        UpdateResults missing = (UpdateResults) service
+            .getUpdates(Collections.singletonList(first), ProjectType.RESOURCE_PACK, "1.12")
+            .get(5, TimeUnit.SECONDS);
+        assertTrue(missing.isEmpty());
+        assertEquals(
+            "1",
+            missing.getUnmatchedProjects()
+                .get(first));
+        assertTrue(
+            missing.getFailed()
+                .isEmpty());
     }
 
     @Test

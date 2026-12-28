@@ -136,12 +136,29 @@ open class ResourcifyScreen(
         }
     }
 
+    internal var forward: (() -> Unit)? = null
+    internal var dismissPopup: (() -> Boolean)? = null
+
+    override fun onMousePressed(mouseButton: Int): Boolean = when (mouseButton) {
+        3 -> onKeyPressed('\u0000', Keyboard.KEY_ESCAPE)
+        4 -> {
+            if (dismissPopup?.invoke() != true) forward?.invoke()
+            true
+        }
+        else -> super.onMousePressed(mouseButton)
+    }
+
     override fun onKeyPressed(typedChar: Char, keyCode: Int): Boolean {
         if (keyCode != Keyboard.KEY_ESCAPE) {
             return super.onKeyPressed(typedChar, keyCode)
         }
 
-        if (!getContext().isFocused && super.onKeyPressed(typedChar, keyCode)) {
+        if (dismissPopup?.invoke() == true) return true
+        if (getContext().isFocused) {
+            getContext().removeFocus()
+            return true
+        }
+        if (super.onKeyPressed(typedChar, keyCode)) {
             return true
         }
 

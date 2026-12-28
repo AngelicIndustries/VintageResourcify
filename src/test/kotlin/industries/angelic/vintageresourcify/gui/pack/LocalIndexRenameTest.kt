@@ -11,6 +11,41 @@ import java.nio.file.Files
 class LocalIndexRenameTest {
     @get:Rule val temporary = TemporaryFolder()
 
+    @Test fun legacyEntriesFollowRunningMinecraftWithoutChangingExistingTracks() {
+        val root = temporary.newFolder()
+        val registry = File(root, LocalIndex.INDEX_FILENAME)
+        registry.writeText("""{"entries":[
+            {"fileName":"Faithful 32x - 1.7.10.zip","platform":"modrinth","projectId":"w0TnApzs","sha1":"hash","allowPrereleases":false},
+            {"fileName":"shader.zip","platform":"curseforge","projectId":"2","sha1":"other","ignoredVersion":"skip"},
+            {"fileName":"pinned.zip","platform":"modrinth","projectId":"3","updateTrack":"1.12"},
+            {"fileName":"any.zip","platform":"modrinth","projectId":"4","updateTrack":null},
+            {"fileName":"old-any.zip","platform":"modrinth","projectId":"5","installedVersion":"v1","minecraftVersions":["1.7.10"]}
+        ]}""")
+        val index = LocalIndex.forFolder(root)
+        val entries = index.listEntries()
+        assertEquals(listOf("1.7.10", "1.7.10", "1.12", null, null), entries.map { it.updateTrack })
+        assertEquals("skip", entries[1].ignoredVersion)
+
+        index.setUpdateTrack(entries[0].fileName, null)
+        // Read the persisted data through a fresh index, bypassing the per-folder cache.
+        val reopened = temporary.newFolder()
+        registry.copyTo(File(reopened, LocalIndex.INDEX_FILENAME))
+        val saved = LocalIndex.forFolder(reopened).listEntries()
+        assertEquals(entries[0].copy(updateTrack = null), saved[0])
+        assertEquals(entries.drop(1), saved.drop(1))
+    }
+
+    @Test fun recordingWithoutVersionMetadataDefaultsToRunningMinecraftAndKeepsSubsequentAny() {
+        val root = temporary.newFolder()
+        val file = File(root, "pack.zip").apply { writeText("fixture") }
+        val index = LocalIndex.forFolder(root)
+        index.record(file, "modrinth", "project")
+        assertEquals("1.7.10", index.lookupByFileName(file)?.updateTrack)
+        index.setUpdateTrack(file, null)
+        index.record(file, "modrinth", "project", previous = index.lookupByFileName(file))
+        assertNull(index.lookupByFileName(file)!!.updateTrack)
+    }
+
     @Test fun renameKeepsEveryUpdatePreferenceAndIdentity() {
         val root = temporary.newFolder("packs")
         val folder = File(root, "Folder").apply { mkdir() }

@@ -41,7 +41,7 @@ open class ModrinthApiService(
     internal val apiUrl: String,
     internal val browserBaseUrl: String,
     private val stablePlatformId: String = serviceName.lowercase(),
-) : IService {
+) : IService, ExactFileLookup {
     private var minecraftVersions: CompletableFuture<List<ModrinthMinecraftVersion>>? = null
     private var categories: CompletableFuture<List<ModrinthCategory>>? = null
 
@@ -167,57 +167,72 @@ open class ModrinthApiService(
             .associateBy { project -> ids.first { project.getId() == it } }
     }
 
+    private fun lookup(hashes: List<String>) = URL("$apiUrl/version_files")
+        .postAndGetJson<Map<String, ModrinthVersion>, ModrinthHashLookupFormat>(ModrinthHashLookupFormat(hashes))
+        ?: error("Failed to resolve installed versions")
+
+    override fun findExactFile(file: File): IVersion? {
+        val sha = checkNotNull(Utils.getSha1(file))
+        return lookup(listOf(sha))[sha]?.bindService(this)
+    }
+
     override fun getUpdates(
         files: List<File>,
         type: ProjectType,
         minecraftVersion: String?,
-    ): CompletableFuture<Map<File, IVersion?>> {
-        return supplyAsync {
-            val hashes = files.mapNotNull {
-                val hash = Utils.getSha1(it)
-                if (hash == null) null else hash to it
-            }.toMap()
-            val loader = when (type) {
-                ProjectType.RESOURCE_PACK, ProjectType.AYCY_RESOURCE_PACK -> "minecraft"
-                ProjectType.IRIS_SHADER -> "iris"
-                ProjectType.OPTIFINE_SHADER -> "optifine"
-                else -> error("$type is not supported in updates")
-            }
-            if (minecraftVersion == null) {
-                return@supplyAsync getLatestUnfilteredUpdates(hashes, loader)
-            }
-            val data: Map<String, ModrinthVersion> = URL("${apiUrl}/version_files/update").postAndGetJson<Map<String, ModrinthVersion>, ModrinthUpdateFormat>(
-                ModrinthUpdateFormat(
-                    loaders = listOf(loader),
-                    hashes = hashes.keys.toList(),
-                    gameVersions = listOf(minecraftVersion),
-                )
-            ) ?: error("Failed to fetch updates")
-            // Associate with file, and if we already have the latest version, set the result to null
-            data.map { hashes[it.key]!! to if (it.key == it.value.getSha1()) null else it.value.bindService(this) }.toMap()
+    ): CompletableFuture<Map<File, IVersion?>> = supplyAsync {
+        val results = UpdateResults()
+        val hashes = files.groupBy { Utils.getSha1(it) }.toMutableMap()
+        hashes.remove(null)?.let { results.failed.addAll(it) }
+        val keys = hashes.keys.filterNotNull()
+        if (keys.isEmpty()) return@supplyAsync results
+        val loader = when (type) {
+            ProjectType.RESOURCE_PACK, ProjectType.AYCY_RESOURCE_PACK -> "minecraft"
+            ProjectType.IRIS_SHADER -> "iris"
+            ProjectType.OPTIFINE_SHADER -> "optifine"
+            else -> error("$type is not supported in updates")
         }
-    }
-
-    private fun getLatestUnfilteredUpdates(
-        hashes: Map<String, File>,
-        loader: String,
-    ): Map<File, IVersion?> {
-        val installed = URL("${apiUrl}/version_files")
-            .postAndGetJson<Map<String, ModrinthVersion>, ModrinthHashLookupFormat>(
-                ModrinthHashLookupFormat(hashes.keys.toList())
-            ) ?: error("Failed to resolve installed versions")
-        val projectVersions = mutableMapOf<String, List<ModrinthVersion>>()
-        return installed.mapNotNull { (hash, current) ->
-            val localFile = hashes[hash] ?: return@mapNotNull null
-            val versions = projectVersions.getOrPut(current.getProjectId()) {
-                URL("${apiUrl}/project/${current.getProjectId()}/version")
-                    .getJson<List<ModrinthVersion>>()
-                    ?.onEach { it.bindService(this) }
-                    ?.filter { it.hasFile() && loader in it.getLoaders() }
-                    ?: error("Failed to fetch project versions")
+        val updates = if (minecraftVersion == null) emptyMap() else {
+            URL("$apiUrl/version_files/update").postAndGetJson<Map<String, ModrinthVersion>, ModrinthUpdateFormat>(
+                ModrinthUpdateFormat(loaders = listOf(loader), hashes = keys, gameVersions = listOf(minecraftVersion))
+            ) ?: error("Failed to fetch updates")
+        }
+        for ((hash, version) in updates) {
+            hashes[hash]?.forEach { results[it] = version.bindService(this).takeUnless { it.getSha1() == hash } }
+        }
+        // A filtered response omits both unknown hashes and known files with no matching build.
+        val missing = keys.filterNot(updates::containsKey)
+        if (missing.isEmpty()) return@supplyAsync results
+        val installed = try {
+            lookup(missing)
+        } catch (e: Exception) {
+            if (updates.isEmpty()) throw e
+            missing.forEach { results.failed.addAll(hashes.getValue(it)) }
+            return@supplyAsync results
+        }
+        val projects = mutableMapOf<String, List<ModrinthVersion>?>()
+        for (hash in missing) {
+            val current = installed[hash] ?: continue
+            val projectId = current.getProjectId()
+            val copies = hashes.getValue(hash)
+            if (minecraftVersion != null) {
+                copies.forEach { results.unmatchedProjects[it] = projectId }
+                continue
             }
-            localFile to latestModrinthUpdate(versions, current, hash)
-        }.toMap()
+            if (projectId !in projects) {
+                projects[projectId] = runCatching {
+                    URL("$apiUrl/project/$projectId/version").getJson<List<ModrinthVersion>>()
+                        ?.filter { it.hasFile() && loader in it.getLoaders() }?.onEach { it.bindService(this) }
+                }.getOrNull()
+            }
+            val versions = projects[projectId]
+            for (file in copies) when {
+                versions == null -> results.failed.add(file)
+                versions.isEmpty() -> results.unmatchedProjects[file] = projectId
+                else -> results[file] = latestModrinthUpdate(versions, current, hash)
+            }
+        }
+        results
     }
 
     private fun ProjectType.getProjectType(): String? = when (this) {

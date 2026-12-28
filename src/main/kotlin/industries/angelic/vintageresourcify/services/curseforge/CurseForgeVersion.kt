@@ -72,7 +72,7 @@ data class CurseForgeVersion(
         1 -> VersionType.RELEASE
         2 -> VersionType.BETA
         3 -> VersionType.ALPHA
-        else -> VersionType.RELEASE
+        else -> VersionType.UNKNOWN
     }
 
     override fun getLoaders(): List<String> =
@@ -82,7 +82,7 @@ data class CurseForgeVersion(
         return gameVersions.filter { MC_VERSION_REGEX.containsMatchIn(it) }.sortedBy {
             it.split(".").joinToString("") { v ->
                 v.replace(Regex("[^0-9]"), "").padStart(2, '0')
-            }.toInt()
+            }.toIntOrNull() ?: Int.MAX_VALUE
         }
     }
 

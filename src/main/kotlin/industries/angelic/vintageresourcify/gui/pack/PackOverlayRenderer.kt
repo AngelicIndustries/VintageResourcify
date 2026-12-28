@@ -340,11 +340,12 @@ object PackOverlayRenderer {
         val mc = Minecraft.getMinecraft()
         val fr = mc.fontRenderer ?: return
         val pad = 3
-        val tw = fr.getStringWidth(text)
-        val boxW = tw + pad * 2
-        val boxH = fr.FONT_HEIGHT + pad * 2
-        val screenW = mc.currentScreen?.width ?: Int.MAX_VALUE
-        val screenH = mc.currentScreen?.height ?: Int.MAX_VALUE
+        val screenW = mc.currentScreen?.width ?: return
+        val screenH = mc.currentScreen?.height ?: return
+        val lines = text.lines().flatMap { fr.listFormattedStringToWidth(it, screenW - 12).map { part -> part.toString() } }
+            .take(((screenH - 10) / 10).coerceAtLeast(1))
+        val boxW = (lines.maxOfOrNull { fr.getStringWidth(it) } ?: 0) + pad * 2
+        val boxH = lines.size * 10 + pad * 2
         // Prefer to the right of the cursor; flip to the left if that
         // would clip past the screen's right edge.
         var bx = pendingTooltipX + 8
@@ -354,7 +355,7 @@ object PackOverlayRenderer {
         GL11.glDisable(GL11.GL_BLEND)
         GL11.glColor4f(1f, 1f, 1f, 1f)
         Gui.drawRect(bx, by, bx + boxW, by + boxH, 0xFF000000.toInt())
-        fr.drawString(text, bx + pad, by + pad, 0xFFFFFFFF.toInt(), false)
+        lines.forEachIndexed { i, line -> fr.drawString(line, bx + pad, by + pad + i * 10, 0xFFFFFFFF.toInt(), false) }
     }
 
     /**

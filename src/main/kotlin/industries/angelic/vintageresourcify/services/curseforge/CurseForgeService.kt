@@ -26,7 +26,6 @@ import java.io.File
 import java.net.URI
 import java.net.URL
 import java.time.Instant
-import java.time.format.DateTimeFormatter
 import java.util.concurrent.CompletableFuture
 
 /**
@@ -37,7 +36,7 @@ open class CurseForgeApiService(
     private val serviceName: String,
     val apiUrl: String,
     private val stablePlatformId: String = serviceName.lowercase(),
-) : IService {
+) : IService, ExactFileLookup {
     private var minecraftVersions: CompletableFuture<List<String>>? = null
     private var categories: CompletableFuture<List<CurseForgeCategory>>? = null
 
@@ -173,89 +172,56 @@ open class CurseForgeApiService(
             ?: error("Failed to fetch mods.")
     }
 
+    private fun fingerprint(file: File): Long? {
+        if (file.length() >= 512L * 1024 * 1024) return null
+        val bytes = file.readBytes()
+        return MurmurHash2.cfHash(bytes, bytes.size)
+    }
+
+    private fun lookup(hashes: List<Long>) = URL("$apiUrl/fingerprints/432")
+        .postAndGetJson<CurseForgeFingerprintResponse, CurseForgeFingerprint>(
+            CurseForgeFingerprint(hashes), headers = requestHeaders()
+        )?.data?.exactMatches ?: error("Failed to fetch fingerprints")
+
+    override fun findExactFile(file: File): IVersion? {
+        val hash = fingerprint(file) ?: return null
+        return lookup(listOf(hash)).firstOrNull { it.file.fileFingerprint == hash }?.file?.bindService(this)
+    }
+
     override fun getUpdates(
         files: List<File>,
         type: ProjectType,
         minecraftVersion: String?,
-    ): CompletableFuture<Map<File, IVersion?>> {
-        return supplyAsync {
-            val hashes = files.associateBy {
-                if (it.length() >= 1024 * 1024 * 512) {
-                    // If this file is larger than 512MiB, we will not attempt to load it since for cf's hashing
-                    // we need to load the entire file in memory
-                    return@associateBy null
+    ): CompletableFuture<Map<File, IVersion?>> = supplyAsync {
+        val updates = UpdateResults()
+        val hashes = files.groupBy { runCatching { fingerprint(it) }.getOrNull() }.toMutableMap()
+        hashes.remove(null)?.let { updates.failed.addAll(it) }
+        if (hashes.isEmpty()) return@supplyAsync updates
+        for (match in lookup(hashes.keys.filterNotNull())) {
+            val copies = hashes[match.file.fileFingerprint] ?: continue
+            try {
+                fun eligible(file: CurseForgeVersion) = minecraftVersion == null || minecraftVersion in file.getMinecraftVersions()
+                fun date(file: CurseForgeVersion) = Instant.parse(file.getReleaseDate())
+                var latest = match.latestFiles.filter(::eligible).maxByOrNull(::date)
+                if (latest == null) {
+                    val builder = URIBuilder("$apiUrl/mods/${match.id}/files").addParameter("pageSize", "1")
+                    if (minecraftVersion != null) builder.addParameter("gameVersion", minecraftVersion)
+                    val versions = builder.build().toURL().getJson<CurseForgeProject.Versions>(headers = requestHeaders())
+                        ?: error("Failed to fetch project files")
+                    latest = versions.data.firstOrNull(::eligible)
                 }
-                val bytes = it.readBytes()
-                MurmurHash2.cfHash(bytes, bytes.size)
-            }.filterKeys { it != null }
-            val mcVersion = minecraftVersion
-            val result = URL("$apiUrl/fingerprints/432")
-                .postAndGetJson<CurseForgeFingerprintResponse, CurseForgeFingerprint>(
-                    CurseForgeFingerprint(hashes.keys.map { it!! }.toList()),
-                    headers = requestHeaders()
-                )?.data?.exactMatches?.filter {
-                    hashes.containsKey(it.file.fileFingerprint)
-                            // If there is no download url, we can't download this project so we ignore it
-                            && it.file.hasDownloadUrl()
-                } ?: error("Failed to fetch updates")
-            result.forEach { match ->
-                match.file.bindService(this)
-                match.latestFiles.forEach { it.bindService(this) }
+                for (file in copies) when {
+                    latest == null -> updates.unmatchedProjects[file] = match.file.getProjectId()
+                    latest.fileFingerprint == match.file.fileFingerprint || !date(latest).isAfter(date(match.file)) ->
+                        updates[file] = null
+                    !latest.hasDownloadUrl() -> updates.failed.add(file)
+                    else -> updates[file] = latest.bindService(this)
+                }
+            } catch (_: Exception) {
+                updates.failed.addAll(copies)
             }
-
-            val fileFutures: MutableMap<CurseForgeFingerprintMatch, CompletableFuture<CurseForgeVersion?>> =
-                mutableMapOf()
-            for (match in result) {
-                val installedDate = Instant.from(DateTimeFormatter.ISO_INSTANT.parse(match.file.getReleaseDate()))
-                val fileCandidate = match.latestFiles.sortedByDescending {
-                    Instant.from(DateTimeFormatter.ISO_INSTANT.parse(it.getReleaseDate()))
-                }.firstOrNull { file ->
-                    (mcVersion == null || file.getMinecraftVersions().contains(mcVersion)) &&
-                        Instant.from(DateTimeFormatter.ISO_INSTANT.parse(file.getReleaseDate())).isAfter(installedDate)
-                }
-                if (fileCandidate == null && !match.latestFiles.any { it.fileFingerprint == match.file.fileFingerprint }) {
-                    fileFutures[match] = supplyAsync {
-                        val builder = URIBuilder("$apiUrl/mods/${match.id}/files")
-                            // We only care about the most recent match
-                            .addParameter("pageSize", "1")
-                        if (mcVersion != null) builder.addParameter("gameVersion", mcVersion)
-                        val versions = builder.build().toURL()
-                            .getJson<CurseForgeProject.Versions>(headers = requestHeaders())
-                            ?: error("Failed to fetch project files")
-                        versions.data.onEach { it.bindService(this) }
-                            .sortedByDescending {
-                                Instant.from(DateTimeFormatter.ISO_INSTANT.parse(it.getReleaseDate()))
-                            }.firstOrNull {
-                                Instant.from(DateTimeFormatter.ISO_INSTANT.parse(it.getReleaseDate())).isAfter(installedDate)
-                            }
-                    }
-                } else {
-                    // Latest files contains update or file is up to date
-                    fileFutures[match] = supply { fileCandidate }
-                }
-            }
-
-            val updates: MutableMap<File, IVersion?> = mutableMapOf()
-            for ((match, future) in fileFutures) {
-                try {
-                    val file = future.get()
-                    if (file?.hasDownloadUrl() == false) {
-                        continue
-                    }
-                    updates[hashes[match.file.fileFingerprint]!!] = file.let {
-                        // If the file is up to date, return null
-                        if (match.file.fileFingerprint == it?.fileFingerprint) {
-                            null
-                        } else {
-                            it
-                        }
-                    }
-                } catch (_: Exception) {
-                }
-            }
-
-            return@supplyAsync updates
         }
+        updates
     }
 
     override fun getSortOptions(): Map<String, String> = mapOf(

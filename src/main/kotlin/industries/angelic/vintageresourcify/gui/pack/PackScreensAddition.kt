@@ -27,6 +27,8 @@ import industries.angelic.vintageresourcify.gui.browsepage.BrowseScreen
 import industries.angelic.vintageresourcify.mixins.early.minecraft.PackScreenAccessor
 import industries.angelic.vintageresourcify.platform.Platform
 import industries.angelic.vintageresourcify.services.DistributionPolicy
+import industries.angelic.vintageresourcify.services.UpdateResults
+import industries.angelic.vintageresourcify.util.PackSourceLookup
 import industries.angelic.vintageresourcify.services.IVersion
 import industries.angelic.vintageresourcify.services.ProjectType
 import industries.angelic.vintageresourcify.services.ServiceRegistry
@@ -93,6 +95,17 @@ object PackScreensAddition {
     @Volatile private var toastUntil: Long = 0L
     @Volatile private var checkGeneration = 0
     private var lastScan: Scan? = null
+    private var pendingMatch: PackSourceLookup.Match? = null
+    private var lookupStatus = ""
+    private var lookingUp = false
+    private var settingsBrowser: URL? = null
+    private var settingsCheckAny = false
+    private var settingsOneTime = false
+    private var changeText = ""
+    private var wrappedText = ""
+    private var changeWidth = 0
+    private var changeLines = emptyList<String>()
+    private var changeScroll = 0
     private var settingsFailed = false
     private var settingsReturnToPanel = false
     @Volatile private var checkInProgress = false
@@ -174,7 +187,8 @@ object PackScreensAddition {
     fun externalPackUpdateLabel(): String {
         val folder = Minecraft.getMinecraft().resourcePackRepository.dirResourcepacks
         val count = badgeCount(ProjectType.RESOURCE_PACK, folder)
-        val suffix = if (reviewCount(ProjectType.RESOURCE_PACK, folder) > 0) " ?" else if (count > 0) " ($count)" else ""
+        val review = reviewCount(ProjectType.RESOURCE_PACK, folder)
+        val suffix = (if (count > 0) " ($count)" else "") + (if (review > 0) " $review?" else "")
         return localize("resourcify.pack.external_updates") + suffix
     }
 
@@ -186,8 +200,7 @@ object PackScreensAddition {
         Gui.func_152125_a(x + 2, y + 2, 0f, 0f, 16, 16, 16, 16, 16f, 16f)
         if (kind == 2) {
             val folder = Minecraft.getMinecraft().resourcePackRepository.dirResourcepacks
-            if (reviewCount(ProjectType.RESOURCE_PACK, folder) > 0) drawReviewBadge(x, y, false)
-            else badgeCount(ProjectType.RESOURCE_PACK, folder).takeIf { it > 0 }?.let { drawUpdateBadge(x, y, it) }
+            drawBadges(x, y, badgeCount(ProjectType.RESOURCE_PACK, folder), reviewCount(ProjectType.RESOURCE_PACK, folder))
         }
     }
 
@@ -245,11 +258,7 @@ object PackScreensAddition {
             )
             val count = badgeCount(type, folder)
             val reviews = reviewCount(type, folder)
-            if (reviews > 0) {
-                drawReviewBadge(upX, upY, false)
-            } else if (count > 0) {
-                drawUpdateBadge(upX, upY, count)
-            }
+            drawBadges(upX, upY, count, reviews)
         }
 
         if (directUpdateActive) {
@@ -298,8 +307,8 @@ object PackScreensAddition {
         val reviews = reviewCount(type, folder)
         val safeUpdates = badgeCount(type, folder)
         if (isInside(mouseX, mouseY, up.first, up.second, BUTTON_SIZE, BUTTON_SIZE) ||
-            (reviews > 0 && isInsideReviewBadge(mouseX, mouseY, up.first, up.second, reviews, false)) ||
-            (reviews == 0 && isInsideUpdateBadge(mouseX, mouseY, up.first, up.second, safeUpdates))) {
+            isInside(mouseX, mouseY, up.first + BUTTON_SIZE + 4 - badgeWidth(safeUpdates) - badgeWidth(reviews),
+                up.second - 1, badgeWidth(safeUpdates) + badgeWidth(reviews), BADGE_HEIGHT)) {
             playDefaultButtonSound()
             openUpdatePanel(type, folder)
             if (!checkInProgress && shouldRefreshOnOpen()) {
@@ -323,6 +332,7 @@ object PackScreensAddition {
             }
             if (keyCode == Keyboard.KEY_ESCAPE) {
                 if (settingsDropdownOpen) settingsDropdownOpen = false
+                else if (settingsTab == SettingsTab.CHANGES) settingsTab = SettingsTab.UPDATES
                 else if (!settingsUpdating) closePackSettings()
                 return true
             }
@@ -398,7 +408,9 @@ object PackScreensAddition {
         return true
     }
 
-    fun openPackSettings(folder: File, file: File, type: ProjectType) {
+    fun openPackSettings(folder: File, file: File, type: ProjectType) = showSettings(folder, file, type)
+
+    private fun showSettings(folder: File, file: File, type: ProjectType, completed: Boolean = false) {
         if (settingsUpdating || updateInProgress) return
         val entry = LocalIndex.forFolder(folder).lookupByFileName(file) ?: return
         settingsReturnToPanel = updatePanelOpen
@@ -409,13 +421,22 @@ object PackScreensAddition {
         settingsFolder = safeCanonical(folder)
         settingsFile = file
         settingsEntry = entry
+        settingsCheckAny = false
+        settingsOneTime = false
         settingsCandidate = null
         settingsTab = SettingsTab.UPDATES
         settingsDropdownOpen = false
         settingsDropdownScroll = 0
         settingsIgnoredScroll = 0
         val cached = entriesSnapshot().firstOrNull { sameFile(it.oldFile, file) && it.localEntry == entry && it.status != UpdateStatus.UPDATED }
-        if (cached?.version == null) loadPackSettings()
+        settingsBrowser = cached?.browser
+        if (completed) {
+            settingsRequestToken++
+            settingsLoading = false
+            settingsFailed = false
+            settingsStatus = localize("resourcify.pack_updates.status.updated")
+            loadTrackOptions(entry, type, settingsRequestToken)
+        } else if (cached?.version == null) loadPackSettings()
         else {
             settingsRequestToken++
             settingsCandidate = cached.version
@@ -469,7 +490,8 @@ object PackScreensAddition {
                 if (result == UpdateStatus.UPDATED) {
                     removeCachedCandidate(file)
                     playDownloadChime()
-                } else if (result == UpdateStatus.FAILED) {
+                    showSettings(folder, file, type, completed = true)
+                } else if (result == UpdateStatus.FAILED || result == UpdateStatus.BROWSER) {
                     openPackSettings(folder, file, type)
                 } else showToast(statusLabel(entry), durationMs = 5_000)
             }
@@ -496,6 +518,18 @@ object PackScreensAddition {
             if (!autoCheckedScreens.add(screen)) return
         }
         startUpdateCheck(type, folder)
+    }
+
+    /** Returning from a project must not offer the old replacement again. */
+    internal fun installedFromBrowser(type: ProjectType, file: File) {
+        if (panelType != type) return
+        if (checkInProgress) {
+            checkGeneration++
+            checkInProgress = false
+        }
+        autoCheckedScreens.clear()
+        removeCachedCandidate(file)
+        lastScan = null
     }
 
     fun openBrowser(type: ProjectType, folder: File, screen: GuiScreen) {
@@ -589,11 +623,63 @@ object PackScreensAddition {
         }
     }
 
+    private fun findPackSource(type: ProjectType, folder: File) {
+        if (lookingUp || checkInProgress || updateInProgress) return
+        val token = checkGeneration
+        val roots = packFolders(type, folder).map(::safeCanonical)
+        val confirm = pendingMatch
+        pendingMatch = null
+        lookingUp = true
+        lookupStatus = localize("resourcify.pack_settings.loading")
+        Thread({
+            var match: PackSourceLookup.Match? = null
+            var status = ""
+            var verified = false
+            try {
+                if (confirm != null) {
+                    verified = confirm.stillMatches()
+                    if (!verified) status = localize("resourcify.pack.changed")
+                } else {
+                    val picked = FileUtil.pickFile(localize("resourcify.pack.choose_local"), folder, "zip")
+                    val file = picked.file?.canonicalFile
+                    if (file == null) {
+                        if (picked.status != FileUtil.FilePickerResult.Status.CANCELLED)
+                            status = localize("resourcify.pack.file_picker_failed")
+                    } else {
+                        val result = PackSourceLookup.find(file, roots, type, ServiceRegistry.getAllServices())
+                        match = result.match
+                        status = result.failedProvider?.let { localize("resourcify.pack.lookup_failed", it) }
+                            ?: localize("resourcify.pack.no_source")
+                    }
+                }
+            } catch (e: Exception) {
+                status = localize((e as? PackFiles.Invalid)?.reason ?: "resourcify.pack_updates.check_failed")
+            }
+            runClientSync {
+                if (token != checkGeneration) return@runClientSync
+                lookingUp = false
+                lookupStatus = status
+                pendingMatch = match
+                if (verified && confirm != null) {
+                    val index = LocalIndex.forFolder(confirm.root)
+                    if (index.lookupByFileName(confirm.file) == null && confirm.file.isFile) {
+                        index.recordVerified(confirm.file, confirm.platform, confirm.version.getProjectId(), confirm.version,
+                            Platform.getMcVersion(), null, confirm.sha, confirm.version.getVersionNumber() ?: confirm.version.getName())
+                    }
+                    startUpdateCheck(type, folder)
+                }
+            }
+        }, "Resourcify-FindPackSource").apply { isDaemon = true }.start()
+    }
+
     private fun startUpdateCheck(type: ProjectType, folder: File) {
         setPanelContext(type, folder)
         if (checkInProgress || updateInProgress || settingsUpdating || directUpdateOpen) return
         val token = ++checkGeneration
         checkInProgress = true
+        pendingMatch = null
+        lookupStatus = ""
+        lookingUp = false
         lastScan = null
         synchronized(updateLock) {
             updateEntries.clear()
@@ -632,7 +718,7 @@ object PackScreensAddition {
 
     private data class Scan(
         val entries: List<UpdateEntry>, val tracked: Int, val missing: Int,
-        val unmanaged: Int, val ignored: Int, val unavailable: Set<String>,
+        val unmanaged: Int, val ignored: Int,
     )
 
     private fun scanUpdates(type: ProjectType, folder: File): Scan {
@@ -652,28 +738,31 @@ object PackScreensAddition {
         }
         var missing = tracked.size
         var ignoredCount = 0
-        val unavailable = linkedSetOf<String>()
+
 
         val results = mutableListOf<UpdateEntry>()
         val byQuery = tracked.groupBy { UpdateQuery(it.localEntry.platform, it.localEntry.updateTrack) }
         for ((query, items) in byQuery) {
             val platform = query.platform
+            fun problem(pack: TrackedPack, issue: Issue) {
+                results.add(UpdateEntry(pack.folder, pack.file, null, pack.localEntry, UpdateDisposition.PROBLEM, issue = issue))
+            }
             if (!DistributionPolicy.canDownloadFrom(platform)) {
-                unavailable.add(platform)
+                items.forEach { problem(it, Issue.DISABLED) }
                 VintageResourcify.LOG.info("Skipping updates from platform {} because downloads are disabled for this distribution", platform)
                 continue
             }
             val service = ServiceRegistry.getAllServices()
                 .firstOrNull { it.getPlatformId() == platform && it.isProjectTypeSupported(type) }
             if (service == null) {
-                unavailable.add(platform)
+                items.forEach { problem(it, Issue.DISABLED) }
                 VintageResourcify.LOG.warn("No service registered for platform {}", platform)
                 continue
             }
             val map = try {
                 service.getUpdates(items.map { it.file }, type, query.minecraftVersion).join()
             } catch (e: Throwable) {
-                unavailable.add(service.getName())
+                items.forEach { problem(it, Issue.FAILED) }
                 VintageResourcify.LOG.warn("getUpdates failed for {}", service.getName(), e)
                 continue
             }
@@ -684,7 +773,7 @@ object PackScreensAddition {
                 val version = response?.value
                 val localEntry = trackedPack.localEntry
                 if (response == null || (version != null && version.getProjectId() != localEntry.projectId)) {
-                    unavailable.add(service.getName())
+                    problem(trackedPack, issueFor(map, file, localEntry))
                     continue
                 }
                 missing--
@@ -702,7 +791,23 @@ object PackScreensAddition {
             }
         }
         return Scan(results.sortedWith(compareBy<UpdateEntry> { it.disposition.sortOrder }
-            .thenBy { it.oldFile.name.lowercase(Locale.ROOT) }), tracked.size, missing, unmanaged, ignoredCount, unavailable)
+            .thenBy { it.oldFile.name.lowercase(Locale.ROOT) }), tracked.size, missing, unmanaged, ignoredCount)
+    }
+
+    private enum class Issue { FAILED, UNKNOWN, NO_BUILD, DISABLED }
+
+    private fun issueFor(map: Map<File, IVersion?>?, file: File, entry: LocalIndex.Entry): Issue = when {
+        map == null || map is UpdateResults && file in map.failed -> Issue.FAILED
+        map is UpdateResults && map.unmatchedProjects[file] == entry.projectId -> Issue.NO_BUILD
+        else -> Issue.UNKNOWN
+    }
+
+    private fun issueLabel(issue: Issue, entry: LocalIndex.Entry, track: String?) = when (issue) {
+        Issue.FAILED -> localize("resourcify.pack.lookup_failed", entry.platform)
+        Issue.DISABLED -> localize("resourcify.pack_settings.unavailable")
+        Issue.UNKNOWN -> localize("resourcify.pack.unknown_file", entry.platform)
+        Issue.NO_BUILD -> if (track != null) localize("resourcify.pack.no_build", track)
+            else localize("resourcify.pack.no_loader")
     }
 
     private fun disposition(type: ProjectType, version: IVersion, entry: LocalIndex.Entry): UpdateDisposition {
@@ -721,7 +826,11 @@ object PackScreensAddition {
         }
     }
 
-    private fun loadPackSettings() {
+    private fun loadPackSettings(allVersions: Boolean = false) {
+        settingsCheckAny = false
+        settingsOneTime = allVersions
+        settingsBrowser = null
+        settingsTab = SettingsTab.UPDATES
         val type = settingsType ?: return
         val folder = settingsFolder ?: return
         val file = settingsFile ?: return
@@ -742,26 +851,30 @@ object PackScreensAddition {
         }
         loadTrackOptions(entry, type, token)
         Thread({
-            val response = try {
-                service.getUpdates(listOf(file), type, entry.updateTrack).join().entries
-                    .firstOrNull { sameFile(it.key, file) }
+            val track = entry.updateTrack.takeUnless { allVersions }
+            val map = try {
+                service.getUpdates(listOf(file), type, track).join()
             } catch (e: Throwable) {
                 VintageResourcify.LOG.warn("Could not check updates for {}", file, e)
                 null
             }
+            val response = map?.entries?.firstOrNull { sameFile(it.key, file) }
             val candidate = response?.value?.takeIf { it.getProjectId() == entry.projectId && isNewerThanInstalled(it, entry) }
             runClientSync {
                 if (token != settingsRequestToken || !packSettingsOpen) return@runClientSync
-                settingsFailed = response == null || (response.value != null && response.value?.getProjectId() != entry.projectId)
+                val issue = if (response == null || response.value?.let { it.getProjectId() != entry.projectId } == true)
+                    issueFor(map, file, entry) else null
+                settingsFailed = issue == Issue.FAILED
+                settingsCheckAny = issue == Issue.NO_BUILD && track != null
                 settingsCandidate = candidate
                 settingsLoading = false
                 settingsStatus = when {
-                    settingsFailed -> localize("resourcify.pack_settings.failed", service.getName())
+                    issue != null -> issueLabel(issue, entry, track)
                     candidate == null -> localize("resourcify.pack_settings.up_to_date")
                     isCandidateIgnored(entry, candidate) -> localize("resourcify.pack_updates.ignored")
                     else -> localize("resourcify.pack_settings.update_available")
                 }
-                if (!settingsFailed) syncCachedCandidate(file, entry, candidate)
+                if (!allVersions) syncCachedCandidate(file, entry, candidate, issue)
             }
         }, "Resourcify-PackSettings").apply { isDaemon = true }.start()
     }
@@ -814,7 +927,8 @@ object PackScreensAddition {
 
         fr.drawString(localize("resourcify.pack_settings.track_label"), layout.panelX + PANEL_PADDING, layout.trackY + 7, style.textSecondary, false)
         val track = settingsEntry?.updateTrack
-        val trackText = trackDisplayName(track) + "  v"
+        val trackText = (if (settingsOneTime) localize(if (settingsLoading) "resourcify.pack.one_time" else "resourcify.pack.one_time_done")
+            else trackDisplayName(track)) + "  v"
         drawTextButton(
             layout.trackX, layout.trackY, layout.trackW, TEXT_BUTTON_HEIGHT,
             trimToWidth(fr, trackText, layout.trackW - 8),
@@ -831,12 +945,38 @@ object PackScreensAddition {
             settingsTab == SettingsTab.IGNORED || isInside(mouseX, mouseY, layout.ignoredTabX, layout.tabsY, layout.tabW, TEXT_BUTTON_HEIGHT), style)
 
         val undoX = layout.ignoredTabX + layout.tabW + 4
-        if (settingsEntry?.backup != null) {
-            drawTextButton(undoX, layout.tabsY, layout.tabW, TEXT_BUTTON_HEIGHT, localize("resourcify.pack.undo"),
+        settingsEntry?.backup?.let { backup ->
+            val previous = LocalIndex.installedVersionLabel(backup.previous)
+            val undo = previous?.let { localize("resourcify.pack.undo_version", it) } ?: localize("resourcify.pack.undo")
+            if (isInside(mouseX, mouseY, undoX, layout.tabsY, layout.tabW, TEXT_BUTTON_HEIGHT))
+                PackOverlayRenderer.queueTooltip(undo, mouseX, mouseY)
+            drawTextButton(undoX, layout.tabsY, layout.tabW, TEXT_BUTTON_HEIGHT, undo,
                 !settingsUpdating, !settingsUpdating && isInside(mouseX, mouseY, undoX, layout.tabsY, layout.tabW, TEXT_BUTTON_HEIGHT), style)
         }
         Gui.drawRect(layout.contentX, layout.contentY, layout.contentX + layout.contentW, layout.contentY + layout.contentH, style.panelInset)
-        if (settingsTab == SettingsTab.UPDATES) {
+        if (settingsTab == SettingsTab.CHANGES) {
+            val width = layout.contentW - 22
+            if (changeWidth != width || wrappedText != changeText) {
+                changeWidth = width
+                wrappedText = changeText
+                changeLines = changeText.lines().flatMap { line ->
+                    line.chunked(512).ifEmpty { listOf("") }.flatMap {
+                        fr.listFormattedStringToWidth(it, width).map { part -> part.toString() }
+                    }
+                }
+            }
+            val lines = changeLines
+            val visible = (layout.contentH - 8) / 10
+            val max = (lines.size - visible).coerceAtLeast(0)
+            changeScroll = changeScroll.coerceIn(0, max)
+            lines.drop(changeScroll).take(visible).forEachIndexed { i, line ->
+                fr.drawString(line, layout.contentX + 7, layout.contentY + 5 + 10 * i, style.textPrimary, false)
+            }
+            if (max > 0) {
+                val top = layout.contentY + (layout.contentH - 10) * changeScroll / max
+                Gui.drawRect(layout.contentX + layout.contentW - 5, top, layout.contentX + layout.contentW, top + 10, style.accent)
+            }
+        } else if (settingsTab == SettingsTab.UPDATES) {
             drawSettingsUpdateContent(layout, mouseX, mouseY, style)
         } else {
             drawSettingsIgnoredContent(layout, mouseX, mouseY, style)
@@ -875,9 +1015,18 @@ object PackScreensAddition {
         val ignored = candidate != null && settingsEntry?.let { isCandidateIgnored(it, candidate) } == true
         if (settingsLoading || settingsUpdating || candidate == null || ignored) {
             fr.drawString(trimToWidth(fr, settingsStatus, layout.contentW - 16), x, y, style.textSecondary, false)
+            if (settingsCheckAny && !settingsUpdating) drawTextButton(x, y + 16, 124, TEXT_BUTTON_HEIGHT,
+                localize("resourcify.pack.check_any"), true, isInside(mouseX, mouseY, x, y + 16, 124, TEXT_BUTTON_HEIGHT), style)
             return
         }
-        fr.drawString(trimToWidth(fr, if (settingsFailed) settingsStatus else versionLabel(candidate), layout.contentW - 16),
+        val browser = settingsBrowser != null
+        val pick = browser && candidate.getSha1().isNotBlank()
+        val title = when {
+            settingsFailed -> settingsStatus
+            browser -> localize(if (pick) "resourcify.download.browser_required" else "resourcify.download.no_hash")
+            else -> versionLabel(candidate)
+        }
+        fr.drawString(trimToWidth(fr, title, layout.contentW - 16),
             x, y, if (settingsFailed) 0xFFFF7777.toInt() else style.textPrimary, false)
         fr.drawString(
             trimToWidth(
@@ -900,12 +1049,17 @@ object PackScreensAddition {
             false,
         )
         val buttonY = layout.contentY + layout.contentH - TEXT_BUTTON_HEIGHT - 7
-        drawTextButton(x, buttonY, 112, TEXT_BUTTON_HEIGHT, localize("resourcify.pack_updates.ignore_version"), true,
-            isInside(mouseX, mouseY, x, buttonY, 112, TEXT_BUTTON_HEIGHT), style)
+        val ignoreW = minOf(112, (layout.contentW - 120) / 2)
+        drawTextButton(x, buttonY, ignoreW, TEXT_BUTTON_HEIGHT, localize(if (pick) "resourcify.download.pick_short" else "resourcify.pack_updates.ignore_version"), true,
+            isInside(mouseX, mouseY, x, buttonY, ignoreW, TEXT_BUTTON_HEIGHT), style)
         val updateW = 96
         val updateX = layout.contentX + layout.contentW - updateW - 8
+        val changesX = x + ignoreW + 4
+        val changesW = updateX - changesX - 4
+        drawTextButton(changesX, buttonY, changesW, TEXT_BUTTON_HEIGHT, localize("resourcify.updates.changelog"), true,
+            isInside(mouseX, mouseY, changesX, buttonY, changesW, TEXT_BUTTON_HEIGHT), style)
         drawTextButton(updateX, buttonY, updateW, TEXT_BUTTON_HEIGHT,
-            localize(if (settingsFailed) "resourcify.download.retry" else if (safe) "resourcify.updates.update" else "resourcify.pack_updates.update_anyway"), true,
+            localize(if (browser) "resourcify.download.open_browser" else if (settingsFailed) "resourcify.download.retry" else if (safe) "resourcify.updates.update" else "resourcify.pack_updates.update_anyway"), true,
             isInside(mouseX, mouseY, updateX, buttonY, updateW, TEXT_BUTTON_HEIGHT), style)
     }
 
@@ -1041,24 +1195,38 @@ object PackScreensAddition {
             val file = settingsFile ?: return true
             index.setPrereleases(file, settingsEntry?.allowPrereleases != true)
             settingsEntry = index.lookupByFileName(file)
-            settingsEntry?.let { syncCachedCandidate(file, it, settingsCandidate) }
+            if (!settingsOneTime && settingsCandidate != null) settingsEntry?.let { syncCachedCandidate(file, it, settingsCandidate) }
             return true
         }
         if (!settingsLoading && !settingsUpdating && settingsTab == SettingsTab.UPDATES) {
+            if (settingsCheckAny && isInside(mouseX, mouseY, layout.contentX + 8, layout.contentY + 24, 124, TEXT_BUTTON_HEIGHT)) {
+                playDefaultButtonSound()
+                loadPackSettings(allVersions = true)
+                return true
+            }
             val candidate = settingsCandidate
             if (candidate != null && settingsEntry?.let { !isCandidateIgnored(it, candidate) } == true) {
                 val buttonY = layout.contentY + layout.contentH - TEXT_BUTTON_HEIGHT - 7
                 val ignoreX = layout.contentX + 8
-                if (isInside(mouseX, mouseY, ignoreX, buttonY, 112, TEXT_BUTTON_HEIGHT)) {
+                val ignoreW = minOf(112, (layout.contentW - 120) / 2)
+                val changesX = ignoreX + ignoreW + 4
+                if (isInside(mouseX, mouseY, changesX, buttonY, layout.contentX + layout.contentW - 108 - changesX, TEXT_BUTTON_HEIGHT)) {
+                    showChanges(candidate)
+                    return true
+                }
+                if (isInside(mouseX, mouseY, ignoreX, buttonY, ignoreW, TEXT_BUTTON_HEIGHT)) {
                     playDefaultButtonSound()
-                    ignoreSettingsCandidate(candidate)
+                    if (settingsBrowser != null && candidate.getSha1().isNotBlank()) startSettingsUpdate(candidate, pick = true)
+                    else ignoreSettingsCandidate(candidate)
                     return true
                 }
                 val updateW = 96
                 val updateX = layout.contentX + layout.contentW - updateW - 8
                 if (isInside(mouseX, mouseY, updateX, buttonY, updateW, TEXT_BUTTON_HEIGHT)) {
                     playDefaultButtonSound()
-                    startSettingsUpdate(candidate)
+                    val browser = settingsBrowser
+                    if (browser != null) UrlOpener.openLinkPrompted(browser.toString(), screen)
+                    else startSettingsUpdate(candidate)
                     return true
                 }
             }
@@ -1092,6 +1260,24 @@ object PackScreensAddition {
         return true
     }
 
+    private fun showChanges(version: IVersion) {
+        settingsTab = SettingsTab.CHANGES
+        changeScroll = 0
+        changeText = localize("resourcify.project.loading_changelog")
+        val token = settingsRequestToken
+        CompletableFuture.supplyAsync { version.getChangeLog().join() }.whenComplete { text, error ->
+            runClientSync {
+                if (token != settingsRequestToken || settingsCandidate !== version) return@runClientSync
+                val title = localize("resourcify.pack.change_title", version.getVersionNumber() ?: version.getName())
+                changeText = title + "\n\n" + when {
+                    error != null -> localize("resourcify.project.failed_changelog")
+                    text.isNullOrBlank() -> localize("resourcify.project.no_changelog")
+                    else -> text.take(8192).replace(Regex("<[^>]+>"), " ").trim()
+                }
+            }
+        }
+    }
+
     private fun handlePackSettingsMouseInput(): Boolean {
         if (!isSettingsVisibleOnCurrentScreen()) {
             closePackSettings()
@@ -1104,6 +1290,8 @@ object PackScreensAddition {
         if (settingsDropdownOpen) {
             val max = (settingsTrackOptions.size - SETTINGS_DROPDOWN_ROWS).coerceAtLeast(0)
             settingsDropdownScroll = (settingsDropdownScroll - wheelDirection(wheel)).coerceIn(0, max)
+        } else if (settingsTab == SettingsTab.CHANGES) {
+            changeScroll = (changeScroll - 3 * wheelDirection(wheel)).coerceAtLeast(0)
         } else if (settingsTab == SettingsTab.IGNORED) {
             val screen = Minecraft.getMinecraft().currentScreen ?: return true
             val visibleRows = (settingsLayout(screen).contentH / SETTINGS_IGNORED_ROW_HEIGHT).coerceAtLeast(1)
@@ -1146,7 +1334,7 @@ object PackScreensAddition {
         settingsStatus = localize("resourcify.pack_settings.update_restored")
         val candidate = settingsCandidate
         val localEntry = settingsEntry
-        if (candidate != null && localEntry != null && !isCandidateIgnored(localEntry, candidate)) {
+        if (!settingsOneTime && candidate != null && localEntry != null && !isCandidateIgnored(localEntry, candidate)) {
             syncCachedCandidate(file, localEntry, candidate)
         }
     }
@@ -1156,13 +1344,14 @@ object PackScreensAddition {
         refreshCachedUpdateStatus()
     }
 
-    private fun syncCachedCandidate(file: File, localEntry: LocalIndex.Entry, candidate: IVersion?) {
+    private fun syncCachedCandidate(file: File, localEntry: LocalIndex.Entry, candidate: IVersion?, issue: Issue? = null) {
         synchronized(updateLock) {
             updateEntries.removeAll { sameFile(it.oldFile, file) }
-            if (candidate != null && !isCandidateIgnored(localEntry, candidate) && isNewerThanInstalled(candidate, localEntry)) {
-                val disposition = disposition(settingsType ?: return, candidate, localEntry)
-                val packFolder = PackHostCompat.owner(file) ?: file.parentFile ?: return@synchronized
-                updateEntries.add(UpdateEntry(packFolder, file, candidate, localEntry, disposition))
+            if (issue != null || (candidate != null && !isCandidateIgnored(localEntry, candidate) && isNewerThanInstalled(candidate, localEntry))) {
+                val disposition = if (issue != null) UpdateDisposition.PROBLEM
+                    else disposition(settingsType ?: return, checkNotNull(candidate), localEntry)
+                val packFolder = settingsFolder ?: PackHostCompat.owner(file) ?: file.parentFile ?: return@synchronized
+                updateEntries.add(UpdateEntry(packFolder, file, candidate, localEntry, disposition, issue = issue))
                 updateEntries.sortWith(compareBy<UpdateEntry> { it.disposition.sortOrder }
                     .thenBy { it.oldFile.name.lowercase(Locale.ROOT) })
             }
@@ -1171,13 +1360,11 @@ object PackScreensAddition {
     }
 
     private fun refreshCachedUpdateStatus() {
-        val entries = entriesSnapshot()
+        val entries = entriesSnapshot().filter { it.status != UpdateStatus.UPDATED }
         val safe = entries.count { it.disposition == UpdateDisposition.SAFE }
         val review = entries.count { it.disposition == UpdateDisposition.REVIEW }
         val scan = lastScan
         updateStatusText = when {
-            scan != null && scan.missing > 0 -> localize("resourcify.pack_updates.incomplete",
-                scan.tracked - scan.missing, scan.tracked, scan.unavailable.joinToString(", "))
             scan?.tracked == 0 && entries.isEmpty() -> localize("resourcify.pack_updates.untracked")
             safe > 0 && review > 0 -> localize("resourcify.pack_updates.summary", safe, review)
             safe > 0 -> localize(
@@ -1190,13 +1377,14 @@ object PackScreensAddition {
                 else "resourcify.pack_updates.review.many",
                 review,
             )
+            entries.isNotEmpty() -> localize("resourcify.pack.issues", entries.size)
             scan == null -> localize("resourcify.pack_updates.check_again")
             scan.ignored > 0 -> localize("resourcify.pack_updates.ignored_count", scan.ignored)
             else -> localize("resourcify.pack_updates.all_up_to_date")
         }
     }
 
-    private fun startSettingsUpdate(candidate: IVersion?) {
+    private fun startSettingsUpdate(candidate: IVersion?, pick: Boolean = false) {
         val type = settingsType ?: return
         val folder = settingsFolder ?: return
         val file = settingsFile ?: return
@@ -1209,15 +1397,20 @@ object PackScreensAddition {
         val updateEntry = UpdateEntry(folder, file, candidate, localEntry, disposition)
         val token = ++settingsRequestToken
         Thread({
-            val result = performUpdate(updateEntry, type)
+            val result = performUpdate(updateEntry, type, pick = pick)
             runClientSync {
                 settingsUpdating = false
                 if (token != settingsRequestToken || !packSettingsOpen) return@runClientSync
+                updateEntry.status = result
                 settingsStatus = statusLabel(updateEntry)
+                if (result == UpdateStatus.BROWSER) settingsBrowser = updateEntry.browser
                 if (result == UpdateStatus.UPDATED) {
                     playDownloadChime()
                     removeCachedCandidate(file)
                     settingsEntry = LocalIndex.forFolder(folder).lookupByFileName(file)
+                    settingsOneTime = false
+                    settingsCheckAny = false
+                    settingsBrowser = null
                     settingsCandidate = null
                     if (candidate == null) settingsStatus = localize("resourcify.pack.restored")
                 } else {
@@ -1375,8 +1568,19 @@ object PackScreensAddition {
             GL11.glDisable(GL11.GL_SCISSOR_TEST)
         }
         drawScrollBar(listX, listY, listW, listH, entries.size, maxScroll)
-        scan?.takeIf { it.unmanaged > 0 }?.let {
-            fr.drawString(localize(if (it.unmanaged == 1) "resourcify.pack_updates.unmanaged.one" else "resourcify.pack_updates.unmanaged", it.unmanaged), listX, listY + listH + 2, style.textSecondary, false)
+        if (scan != null && scan.unmanaged > 0 && !updateInProgress) {
+            val match = pendingMatch
+            val label = if (match == null) lookupStatus.ifEmpty {
+                localize(if (scan.unmanaged == 1) "resourcify.pack_updates.unmanaged.one" else "resourcify.pack_updates.unmanaged", scan.unmanaged)
+            } else "${match.platform} / ${match.version.getProjectId()} - ${match.file.name}"
+            val footerY = listY + listH + 1
+            fr.drawString(trimToWidth(fr, label, listW - 80), listX, footerY, style.textSecondary, false)
+            val action = localize(if (match == null) "resourcify.pack.find_source" else "resourcify.pack.track")
+            if (!lookingUp) fr.drawString(action, listX + listW - fr.getStringWidth(action), footerY, style.accent, false)
+            if (isInside(mouseX, mouseY, listX, footerY, listW, 9)) {
+                PackOverlayRenderer.queueTooltip(if (match == null) localize("resourcify.pack.find_tip")
+                    else label + "\n" + match.version.getFileName(), mouseX, mouseY)
+            }
         }
 
         if (updateInProgress) {
@@ -1442,7 +1646,6 @@ object PackScreensAddition {
         }
         Gui.drawRect(x, y, x + width, y + ROW_HEIGHT - 1, rowColor)
         val buttonEnabled = !updateInProgress && entry.version != null &&
-            (entry.disposition == UpdateDisposition.SAFE || entry.disposition == UpdateDisposition.REVIEW) &&
             entry.status != UpdateStatus.UPDATED && entry.status != UpdateStatus.UPDATING
         val buttonX = x + width - BUTTON_SIZE - 6
         val ignoreX = buttonX - BUTTON_SIZE - 4
@@ -1454,11 +1657,17 @@ object PackScreensAddition {
 
         PackOverlayRenderer.drawPackIcon(entry.oldFile, iconX, iconY, 32)
         fr.drawString(trimToWidth(fr, entry.oldFile.name, textW), textX, y + 5, style.textPrimary, false)
-        val version = entry.version?.let { localize("resourcify.pack_updates.to_version", versionLabel(it)) }
-            ?: localize("resourcify.pack_updates.current_version")
+        val installed = LocalIndex.installedVersionLabel(entry.localEntry) ?: localize("resourcify.common.unknown")
+        val version = entry.version?.let { installed + " -> " + (it.getVersionNumber() ?: it.getName()) }
+            ?: localize("resourcify.pack_settings.installed_version", installed)
+        if (hovered && mouseX < ignoreX && !updateInProgress) {
+            val details = entry.version?.takeUnless { entry.status == UpdateStatus.UPDATED }?.let { "\n" + it.getFileName() + "\n" + localize("resourcify.pack.changes") }.orEmpty()
+            PackOverlayRenderer.queueTooltip(entry.oldFile.name + details, mouseX, mouseY)
+        }
         fr.drawString(trimToWidth(fr, version, textW), textX, y + 17, style.textSecondary, false)
 
-        val status = statusLabel(entry)
+        val completed = entry.status == UpdateStatus.UPDATED
+        val status = if (completed) localize("resourcify.pack.undo_version", installed) else statusLabel(entry)
         if (status.isNotEmpty()) {
             val statusColor = when (entry.status) {
                 UpdateStatus.UPDATED -> style.accent
@@ -1466,6 +1675,12 @@ object PackScreensAddition {
                 else -> if (entry.disposition == UpdateDisposition.REVIEW) 0xFFFFC266.toInt() else style.textSecondary
             }
             fr.drawString(trimToWidth(fr, status, textW), textX, y + 30, statusColor, false)
+        }
+        if (completed || entry.issue != null) {
+            val label = if (completed) "resourcify.pack.undo_short" else "resourcify.pack.details"
+            drawTextButton(ignoreX, buttonY, 44, BUTTON_SIZE, localize(label), !updateInProgress,
+                !updateInProgress && isInside(mouseX, mouseY, ignoreX, buttonY, 44, BUTTON_SIZE), style)
+            return
         }
         drawEyeOffButton(
             ignoreX,
@@ -1523,6 +1738,10 @@ object PackScreensAddition {
         val listW = panelW - PANEL_PADDING * 2
         val listH = panelH - 78
         val entries = entriesSnapshot()
+        if ((lastScan?.unmanaged ?: 0) > 0 && isInside(mouseX, mouseY, listX + listW - 74, listY + listH, 74, 10)) {
+            findPackSource(type, folder)
+            return true
+        }
         val first = updateScroll.coerceIn(0, maxScroll(entries.size, listH))
         val last = (first + (listH + ROW_HEIGHT - 1) / ROW_HEIGHT).coerceAtMost(entries.size)
         val hit = first + (mouseY - listY) / ROW_HEIGHT
@@ -1533,6 +1752,13 @@ object PackScreensAddition {
             val buttonX = listX + listW - BUTTON_SIZE - 6
             val ignoreX = buttonX - BUTTON_SIZE - 4
             val buttonY = rowY + (ROW_HEIGHT - BUTTON_SIZE) / 2
+            if (entry.status == UpdateStatus.UPDATED || entry.issue != null) {
+                val undo = entry.status == UpdateStatus.UPDATED
+                showSettings(entry.folder, entry.oldFile, type, completed = undo)
+                if (undo && packSettingsOpen && settingsEntry?.backup != null &&
+                    isInside(mouseX, mouseY, ignoreX, buttonY, 44, BUTTON_SIZE)) startSettingsUpdate(null)
+                return true
+            }
             if (entry.status != UpdateStatus.UPDATED &&
                 entry.status != UpdateStatus.UPDATING &&
                 entry.version != null &&
@@ -1544,13 +1770,18 @@ object PackScreensAddition {
             if (entry.status != UpdateStatus.UPDATED &&
                 entry.status != UpdateStatus.UPDATING &&
                 entry.version != null &&
-                (entry.disposition == UpdateDisposition.SAFE || entry.disposition == UpdateDisposition.REVIEW) &&
                 isInside(mouseX, mouseY, buttonX, buttonY, BUTTON_SIZE, BUTTON_SIZE)) {
                 playDefaultButtonSound()
-                if (entry.disposition == UpdateDisposition.REVIEW) openPackSettings(entry.folder, entry.oldFile, type)
+                if (entry.disposition == UpdateDisposition.REVIEW || entry.browser != null) openPackSettings(entry.folder, entry.oldFile, type)
                 else startUpdate(listOf(entry), type, folder)
                 return true
             }
+            if (mouseX < ignoreX) {
+                playDefaultButtonSound()
+                openPackSettings(entry.folder, entry.oldFile, type)
+                settingsCandidate?.let { showChanges(it) }
+            }
+            return true
         }
 
         val buttons = bottomButtons(panelX, panelY, panelW, panelH)
@@ -1601,7 +1832,7 @@ object PackScreensAddition {
                 if (token == checkGeneration) updateStatusText = localize(
                     "resourcify.pack_updates.progress_file", updateCompleted, updateTotal, entry.oldFile.name,
                 )
-                entry.status = performUpdate(entry, type, allowBrowser = entries.size == 1, batch = batch)
+                entry.status = performUpdate(entry, type, batch = batch)
                 updateCompleted++
             }
             applyBatch(batch, type)
@@ -1618,6 +1849,9 @@ object PackScreensAddition {
                     else -> localize("resourcify.pack_updates.result.many", updated)
                 }
                 if (updated > 0) playDownloadChime()
+                attempted.singleOrNull()?.takeIf { it.status == UpdateStatus.BROWSER }?.let {
+                    openPackSettings(it.folder, it.oldFile, type)
+                }
             }
         }, "Resourcify-PackUpdate").apply { isDaemon = true }.start()
     }
@@ -1641,7 +1875,7 @@ object PackScreensAddition {
     }
 
     private fun performUpdate(
-        entry: UpdateEntry, type: ProjectType, allowBrowser: Boolean = true,
+        entry: UpdateEntry, type: ProjectType, pick: Boolean = false,
         batch: MutableList<PreparedUpdate>? = null,
     ): UpdateStatus {
         entry.failure = null
@@ -1650,7 +1884,13 @@ object PackScreensAddition {
         var stage: File? = null
         try {
             if (updateCancelRequested) return UpdateStatus.CANCELLED
-            if (version != null) {
+            if (pick && version != null) {
+                check(DistributionPolicy.canDownloadFrom(platformId))
+                stage = PackFiles.stage(entry.oldFile.parentFile)
+                val selected = FileUtil.pickFile(localize("resourcify.download.pick"), FileUtil.getDefaultFileSelectionDirectory(), "zip")
+                val file = selected.file ?: return UpdateStatus.CANCELLED
+                PackFiles.copyDownloadedZip(file, stage, version)
+            } else if (version != null) {
                 check(DistributionPolicy.canDownloadFrom(platformId))
                 DownloadResolver.targetFile(entry.oldFile.parentFile, version)
                 val resolution = DownloadResolver.resolve(platformId, version)
@@ -1660,9 +1900,7 @@ object PackScreensAddition {
                 activeResolution = null
                 if (updateCancelRequested) return UpdateStatus.CANCELLED
                 if (resolved.isBrowser) {
-                    if (allowBrowser) runClientSync {
-                        if (!updateCancelRequested) UrlOpener.openLinkPrompted(resolved.url.toString(), Minecraft.getMinecraft().currentScreen)
-                    }
+                    entry.browser = resolved.url
                     return UpdateStatus.BROWSER
                 }
                 stage = PackFiles.stage(entry.oldFile.parentFile)
@@ -1804,29 +2042,31 @@ object PackScreensAddition {
             Gui.drawRect(x, y + height - 1, x + width, y + height, style.accent)
         }
         val color = if (enabled) style.textPrimary else style.textSecondary
-        fr.drawString(text, x + (width - fr.getStringWidth(text)) / 2, y + (height - fr.FONT_HEIGHT) / 2, color, false)
+        val label = trimToWidth(fr, text, width - 4)
+        fr.drawString(label, x + (width - fr.getStringWidth(label)) / 2, y + (height - fr.FONT_HEIGHT) / 2, color, false)
     }
 
-    private fun drawUpdateBadge(buttonX: Int, buttonY: Int, count: Int) {
-        val fr = Minecraft.getMinecraft().fontRenderer ?: return
-        val text = if (count > 99) "99+" else count.toString()
-        val textWidth = fr.getStringWidth(text)
-        val width = (textWidth + 6).coerceAtLeast(BADGE_HEIGHT)
-        val x = buttonX + BUTTON_SIZE - width + 4
-        val y = buttonY - 1
-        Gui.drawRect(x, y, x + width, y + BADGE_HEIGHT, 0xFF000000.toInt())
-        Gui.drawRect(x + 1, y + 1, x + width - 1, y + BADGE_HEIGHT - 1, 0xFFFFD33D.toInt())
-        fr.drawString(text, x + (width - textWidth + 1) / 2, y + (BADGE_HEIGHT - fr.FONT_HEIGHT + 1) / 2, 0x202020, false)
-    }
+    private fun badgeLabel(count: Int) = if (count > 99) "99+" else count.toString()
 
-    private fun drawReviewBadge(buttonX: Int, buttonY: Int, hasSafeBadge: Boolean) {
+    private fun badgeWidth(count: Int) = if (count <= 0) 0 else
+        (Minecraft.getMinecraft().fontRenderer.getStringWidth(badgeLabel(count)) + 6).coerceAtLeast(BADGE_HEIGHT)
+
+    private fun drawBadges(buttonX: Int, buttonY: Int, ready: Int, review: Int) {
         val fr = Minecraft.getMinecraft().fontRenderer ?: return
-        val width = BADGE_HEIGHT
-        val x = if (hasSafeBadge) buttonX - width + 3 else buttonX + BUTTON_SIZE - width + 4
+        var right = buttonX + BUTTON_SIZE + 4
         val y = buttonY - 1
-        Gui.drawRect(x, y, x + width, y + BADGE_HEIGHT, 0xFF000000.toInt())
-        Gui.drawRect(x + 1, y + 1, x + width - 1, y + BADGE_HEIGHT - 1, 0xFFD49A43.toInt())
-        fr.drawString("?", x + (width - fr.getStringWidth("?") + 1) / 2, y + (BADGE_HEIGHT - fr.FONT_HEIGHT + 1) / 2, 0x202020, false)
+        fun badge(count: Int, color: Int) {
+            if (count == 0) return
+            val text = badgeLabel(count)
+            val width = badgeWidth(count)
+            val x = right - width
+            Gui.drawRect(x, y, right, y + BADGE_HEIGHT, 0xFF000000.toInt())
+            Gui.drawRect(x + 1, y + 1, right - 1, y + BADGE_HEIGHT - 1, color)
+            fr.drawString(text, x + (width - fr.getStringWidth(text) + 1) / 2, y + (BADGE_HEIGHT - fr.FONT_HEIGHT + 1) / 2, 0x202020, false)
+            right = x
+        }
+        badge(review, 0xFFFFB453.toInt())
+        badge(ready, 0xFF91E49C.toInt())
     }
 
     private fun drawProgressBar(x: Int, y: Int, width: Int, progress: Float, style: ResourcifyStyle.Palette) {
@@ -1840,7 +2080,7 @@ object PackScreensAddition {
 
     private fun bottomButtons(panelX: Int, panelY: Int, panelW: Int, panelH: Int): BottomButtons {
         val innerW = panelW - PANEL_PADDING * 2
-        val compact = innerW < 270
+        val compact = innerW < 280
         val updateAllW = if (compact) 78 else 88
         val checkW = if (compact) 58 else 112
         val closeW = if (compact) 50 else 58
@@ -1849,7 +2089,7 @@ object PackScreensAddition {
         val closeX = panelX + panelW - PANEL_PADDING - closeW
         val checkX = closeX - gap - checkW
         val checkKey = when {
-            !checkInProgress && lastScan?.missing != 0 -> "resourcify.download.retry"
+            !checkInProgress && (lastScan == null || entriesSnapshot().any { it.issue == Issue.FAILED }) -> "resourcify.download.retry"
             compact -> "resourcify.pack_updates.check"
             else -> "resourcify.pack_updates.check_updates"
         }
@@ -1906,7 +2146,7 @@ object PackScreensAddition {
     }
 
     private fun shouldRefreshOnOpen(): Boolean = synchronized(updateLock) {
-        updateEntries.isEmpty() || updateEntries.all { it.status == UpdateStatus.UPDATED }
+        lastScan == null || updateEntries.all { it.status == UpdateStatus.UPDATED || it.issue != null }
     }
 
     private fun badgeCount(type: ProjectType, folder: File): Int {
@@ -1933,6 +2173,7 @@ object PackScreensAddition {
                     } else localize(reason.label)
                     summary + " - " + it.getVersionType().localizedName
                 }.orEmpty()
+                UpdateDisposition.PROBLEM -> issueLabel(checkNotNull(entry.issue), entry.localEntry, entry.localEntry.updateTrack)
                 UpdateDisposition.SAFE -> fileSizeLabel(entry.version?.getFileSize())
             }
             UpdateStatus.UPDATING -> localize("resourcify.pack_updates.status.updating")
@@ -2041,6 +2282,9 @@ object PackScreensAddition {
         panelFolder = canonicalFolder
         if (changed) {
             checkGeneration++
+            pendingMatch = null
+            lookupStatus = ""
+            lookingUp = false
             lastScan = null
             toastText = null
             checkInProgress = false
@@ -2113,29 +2357,6 @@ object PackScreensAddition {
 
     private fun packFolders(type: ProjectType, primaryFolder: File): List<File> {
         return PackHostCompat.roots(type, primaryFolder)
-    }
-
-    private fun isInsideUpdateBadge(mouseX: Int, mouseY: Int, buttonX: Int, buttonY: Int, count: Int): Boolean {
-        if (count <= 0) return false
-        val fr = Minecraft.getMinecraft().fontRenderer ?: return false
-        val text = if (count > 99) "99+" else count.toString()
-        val width = (fr.getStringWidth(text) + 6).coerceAtLeast(BADGE_HEIGHT)
-        val x = buttonX + BUTTON_SIZE - width + 4
-        val y = buttonY - 1
-        return isInside(mouseX, mouseY, x, y, width, BADGE_HEIGHT)
-    }
-
-    private fun isInsideReviewBadge(
-        mouseX: Int,
-        mouseY: Int,
-        buttonX: Int,
-        buttonY: Int,
-        count: Int,
-        hasSafeBadge: Boolean,
-    ): Boolean {
-        if (count <= 0) return false
-        val x = if (hasSafeBadge) buttonX - BADGE_HEIGHT + 3 else buttonX + BUTTON_SIZE - BADGE_HEIGHT + 4
-        return isInside(mouseX, mouseY, x, buttonY - 1, BADGE_HEIGHT, BADGE_HEIGHT)
     }
 
     private fun isInside(mouseX: Int, mouseY: Int, x: Int, y: Int, width: Int, height: Int): Boolean {
@@ -2303,16 +2524,20 @@ object PackScreensAddition {
         @Volatile var disposition: UpdateDisposition,
         @Volatile var status: UpdateStatus = UpdateStatus.PENDING,
         var failure: String? = null,
+        val issue: Issue? = null,
+        var browser: URL? = null,
     )
 
     private enum class UpdateDisposition(val sortOrder: Int) {
         SAFE(0),
         REVIEW(1),
+        PROBLEM(2),
     }
 
     private enum class SettingsTab {
         UPDATES,
         IGNORED,
+        CHANGES,
     }
 
     private enum class UpdateStatus {

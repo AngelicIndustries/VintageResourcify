@@ -1,8 +1,12 @@
 package industries.angelic.vintageresourcify.gui.pack
 
 import industries.angelic.vintageresourcify.services.IVersion
+import industries.angelic.vintageresourcify.services.IService
+import industries.angelic.vintageresourcify.services.ExactFileLookup
+import industries.angelic.vintageresourcify.util.PackSourceLookup
 import industries.angelic.vintageresourcify.services.ProjectType
 import industries.angelic.vintageresourcify.services.VersionType
+import industries.angelic.vintageresourcify.util.Utils
 import industries.angelic.vintageresourcify.util.LocalIndex
 import industries.angelic.vintageresourcify.util.PackCompatibility
 import industries.angelic.vintageresourcify.util.PackFiles
@@ -21,7 +25,7 @@ class PackUpdateTest {
     private val shader = ProjectType.IRIS_SHADER
 
     private fun version(tags: List<String> = listOf("1.7.10"), channel: VersionType = VersionType.RELEASE,
-                        loaders: List<String> = listOf("iris")): IVersion {
+                        loaders: List<String> = listOf("iris"), sha: String = "", size: Long? = null): IVersion {
         return Proxy.newProxyInstance(IVersion::class.java.classLoader, arrayOf(IVersion::class.java)) { _, method, _ ->
             when (method.name) {
                 "getMinecraftVersions" -> tags
@@ -30,7 +34,8 @@ class PackUpdateTest {
                 "getProjectId" -> "project"
                 "getVersionNumber", "getName" -> "2"
                 "getFileName" -> "remote.zip"
-                "getSha1" -> ""
+                "getSha1" -> sha
+                "getFileSize" -> size
                 "getReleaseDate" -> "2026-10-01T00:00:00Z"
                 else -> error(method.name)
             }
@@ -50,6 +55,9 @@ class PackUpdateTest {
         assertEquals(PackCompatibility.MATCH, PackCompatibility.assess(shader, version()))
         assertEquals(PackCompatibility.UNKNOWN, PackCompatibility.assess(shader, version(emptyList())))
         assertEquals(PackCompatibility.DIFFERENT_LOADER, PackCompatibility.assess(shader, version(loaders = listOf("optifine"))))
+        val unknown = version(channel = VersionType.fromName("unlisted"))
+        assertEquals(PackCompatibility.UNKNOWN, PackCompatibility.assess(shader, unknown, true))
+        assertEquals(PackCompatibility.UNKNOWN, PackCompatibility.assess(shader, unknown))
         for (channel in listOf(VersionType.ALPHA, VersionType.BETA)) {
             assertEquals(PackCompatibility.PRERELEASE, PackCompatibility.assess(shader, version(channel = channel)))
             assertEquals(PackCompatibility.MATCH, PackCompatibility.assess(shader, version(channel = channel), true))
@@ -114,6 +122,95 @@ class PackUpdateTest {
         assertEquals(before.copy(allowPrereleases = true), index.lookupByFileName(file))
         assertArrayEquals(original, file.readBytes())
         assertTrue(File(root, ".vr-backups").listFiles()!!.isEmpty())
+    }
+
+    @Test fun manualMatchingRequiresExactBytesAndDoesNotTrackWithoutConfirmation() {
+        val root = temporary.newFolder()
+        val file = pack(File(root, "custom.zip"), "contents")
+        val index = LocalIndex.forFolder(root)
+        val hash = Utils.getSha1(file)!!
+        fun provider(id: String, result: String?) = Proxy.newProxyInstance(IService::class.java.classLoader,
+            arrayOf(IService::class.java, ExactFileLookup::class.java)) { _, method, _ ->
+            when (method.name) {
+                "isProjectTypeSupported" -> true
+                "getName", "getPlatformId" -> id
+                "findExactFile" -> version(sha = result ?: error("offline"))
+                else -> error(method.name)
+            }
+        } as IService
+        val services = listOf(provider("offline", null), provider("wrong", "incorrect"))
+        val unknown = PackSourceLookup.find(file, listOf(root), shader, services)
+        assertNull(unknown.match)
+        assertEquals("offline", unknown.failedProvider)
+        val match = PackSourceLookup.find(file, listOf(root), shader, services + provider("exact", hash)).match!!
+        assertTrue(match.stillMatches())
+        assertEquals("exact", match.platform)
+        assertTrue(index.listEntries().isEmpty())
+        pack(file, "contents changed after the lookup")
+        assertFalse(match.stillMatches())
+        assertThrows(PackFiles.Invalid::class.java) { PackSourceLookup.find(file, emptyList(), shader, services) }
+        assertThrows(PackFiles.Invalid::class.java) {
+            PackSourceLookup.find(file, listOf(root), ProjectType.RESOURCE_PACK, services)
+        }
+    }
+
+    @Test fun pickedDownloadMustMatchReleaseAndRemainIntact() {
+        val root = temporary.newFolder()
+        val source = pack(File(root, "renamed.ZIP"), "selected")
+        val original = source.readBytes()
+        val hash = Utils.getSha1(source)!!
+        val stage = PackFiles.stage(root)
+        for (v in listOf(version(), version(sha = "incorrect", size = source.length()), version(sha = hash, size = 1))) {
+            assertTrue(runCatching { PackFiles.copyDownloadedZip(source, stage, v) }.exceptionOrNull() is PackFiles.Invalid)
+        }
+        PackFiles.copyDownloadedZip(source, stage, version(sha = hash.uppercase(), size = source.length()))
+        assertArrayEquals(original, stage.readBytes())
+        assertArrayEquals(original, source.readBytes())
+    }
+
+    @Test fun concurrentCopiesAreDeduplicatedWithoutOverwritingTheOriginal() {
+        val folder = temporary.newFolder()
+        val original = pack(File(folder, "same.zip"), "original")
+        val before = original.readBytes()
+        val samples = List(6) { pack(temporary.newFile(), "content $it") }
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
+        try {
+            val results = List(48) { n ->
+                pool.submit<PackFiles.Install> {
+                    val stage = samples[n % samples.size].copyTo(PackFiles.stage(folder), overwrite = true)
+                    try { PackFiles.install(stage, original) } finally { stage.delete() }
+                }
+            }.map { it.get() }
+            assertEquals(6, results.count { !it.duplicate })
+            assertEquals(6, results.map { it.file }.toSet().size)
+            assertEquals(7, folder.listFiles()!!.size)
+            assertArrayEquals(before, original.readBytes())
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun stalePreparationsCannotOverwriteANewerInstallOrItsBackup() {
+        val folder = temporary.newFolder()
+        val file = pack(File(folder, "custom.zip"), "original")
+        val original = file.readBytes()
+        val index = LocalIndex.forFolder(folder)
+        index.record(file, "test", "project")
+        val entry = index.lookupByFileName(file)!!
+        val jobs = List(16) { i ->
+            PackReplacement.prepare(folder, file, entry, pack(PackFiles.stage(folder), "update $i"), shader, version())
+        }
+        jobs.first().apply { publish(); finish() }
+        val expected = file.readBytes()
+        for (job in jobs.drop(1)) {
+            assertTrue(runCatching { job.publish() }.isFailure)
+            job.rollback()
+        }
+        assertArrayEquals(expected, file.readBytes())
+        PackReplacement.prepare(folder, file, index.lookupByFileName(file)!!, PackFiles.stage(folder), shader, null)
+            .apply { publish(); finish() }
+        assertArrayEquals(original, file.readBytes())
+        assertTrue(File(folder, ".vr-backups").listFiles()!!.isEmpty())
     }
 
     @Test fun externallyReplacedPackCannotBeOverwrittenByCachedUpdate() {

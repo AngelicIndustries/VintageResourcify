@@ -9,14 +9,24 @@
 
 package industries.angelic.vintageresourcify.util
 
-import industries.angelic.vintageresourcify.config.Config
 import industries.angelic.vintageresourcify.services.IVersion
 import industries.angelic.vintageresourcify.services.ProjectType
-import net.minecraft.client.Minecraft
 import java.io.File
 
 /** Looks up managed installs across the primary and configured additional folders. */
 object InstalledPackLookup {
+
+    @Volatile internal var revision = 0
+    data class Install(val folder: File, val file: File, val entry: LocalIndex.Entry)
+
+    fun projectFiles(type: ProjectType, primaryFolder: File, platform: String, projectId: String): List<Install> =
+        packFolders(type, primaryFolder).flatMap { folder ->
+            LocalIndex.forFolder(folder).listEntries().mapNotNull { entry ->
+                if (entry.platform != platform || entry.projectId != projectId) return@mapNotNull null
+                val file = File(folder, entry.fileName)
+                if (file.isFile) Install(folder, file, entry) else null
+            }
+        }
 
     @JvmStatic
     fun projectEntries(
@@ -24,11 +34,7 @@ object InstalledPackLookup {
         primaryFolder: File,
         platform: String,
         projectId: String,
-    ): List<LocalIndex.Entry> = packFolders(type, primaryFolder).flatMap { folder ->
-        LocalIndex.forFolder(folder).listEntries().filter { entry ->
-            entry.platform == platform && entry.projectId == projectId && File(folder, entry.fileName).exists()
-        }
-    }
+    ): List<LocalIndex.Entry> = projectFiles(type, primaryFolder, platform, projectId).map { it.entry }
 
     @JvmStatic
     fun isVersionInstalled(entries: Collection<LocalIndex.Entry>, platform: String, version: IVersion): Boolean {

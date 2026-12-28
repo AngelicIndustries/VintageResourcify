@@ -19,7 +19,9 @@ package industries.angelic.vintageresourcify.util
 
 import com.google.gson.Gson
 import com.google.gson.GsonBuilder
+import com.google.gson.JsonObject
 import industries.angelic.vintageresourcify.VintageResourcify
+import industries.angelic.vintageresourcify.platform.Platform
 import industries.angelic.vintageresourcify.services.IVersion
 import industries.angelic.vintageresourcify.api.IdentifiedVersion
 import java.io.File
@@ -143,7 +145,12 @@ class LocalIndex private constructor(private val folder: File) {
                 projectId = projectId,
                 installedVersion = version?.let { versionSignature(platform, it) } ?: previous?.installedVersion,
                 minecraftVersions = version?.getMinecraftVersions() ?: previous?.minecraftVersions,
-                updateTrack = updateTrack ?: previous?.updateTrack,
+                updateTrack = when {
+                    updateTrack != null -> updateTrack
+                    previous != null -> previous.updateTrack
+                    version == null -> Platform.getMcVersion()
+                    else -> null
+                },
                 installedReleaseDate = version?.getReleaseDate() ?: previous?.installedReleaseDate,
                 ignoredVersion = null,
                 ignoredUpdates = previous?.ignoredUpdates,
@@ -280,7 +287,16 @@ class LocalIndex private constructor(private val folder: File) {
     private fun load(): IndexFile {
         if (!file.exists()) return IndexFile()
         return try {
-            file.bufferedReader().use { GSON.fromJson(it, IndexFile::class.java) } ?: IndexFile()
+            val json = file.bufferedReader().use { GSON.fromJson(it, JsonObject::class.java) } ?: return IndexFile()
+            // Tracks and installed-version metadata were introduced together. Older writers
+            // omitted null tracks, so keep Any on versioned installs even if the key is absent.
+            json.getAsJsonArray("entries")?.forEach { element ->
+                val entry = element.asJsonObject
+                if (!entry.has("updateTrack") && VERSION_FIELDS.none { entry.get(it)?.isJsonNull == false }) {
+                    entry.addProperty("updateTrack", Platform.getMcVersion())
+                }
+            }
+            GSON.fromJson(json, IndexFile::class.java)
         } catch (e: Throwable) {
             VintageResourcify.LOG.warn("Could not read {}; starting fresh", file, e)
             IndexFile()
@@ -288,6 +304,7 @@ class LocalIndex private constructor(private val folder: File) {
     }
 
     private fun save(strict: Boolean = false) {
+        InstalledPackLookup.revision++
         try {
             if (!folder.exists()) folder.mkdirs()
             val stage = File.createTempFile(".index-", ".tmp", folder)
@@ -305,7 +322,9 @@ class LocalIndex private constructor(private val folder: File) {
 
     companion object {
         const val INDEX_FILENAME = ".resourcify-index.json"
-        private val GSON: Gson = GsonBuilder().setPrettyPrinting().create()
+        private val VERSION_FIELDS = listOf("installedVersion", "minecraftVersions", "installedReleaseDate", "remoteFileId", "versionLabel")
+        // Explicit null is the player's Any selection, including on a migrated legacy install.
+        private val GSON: Gson = GsonBuilder().serializeNulls().setPrettyPrinting().create()
         private val cache = mutableMapOf<File, LocalIndex>()
 
         @Synchronized

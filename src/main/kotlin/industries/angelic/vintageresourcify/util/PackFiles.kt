@@ -1,6 +1,7 @@
 package industries.angelic.vintageresourcify.util
 
 import com.google.gson.JsonParser
+import industries.angelic.vintageresourcify.services.IVersion
 import industries.angelic.vintageresourcify.services.ProjectType
 import java.io.File
 import java.io.IOException
@@ -16,6 +17,16 @@ object PackFiles {
     fun stage(folder: File): File {
         folder.mkdirs()
         return File.createTempFile(".vr-", ".part", folder)
+    }
+
+    fun copyDownloadedZip(source: File, stage: File, version: IVersion) {
+        val expected = version.getSha1()
+        if (expected.isBlank()) throw Invalid("resourcify.download.no_hash")
+        if (!source.isFile || !source.extension.equals("zip", true) ||
+            version.getFileSize()?.let { it > 0 && it != source.length() } == true)
+            throw Invalid("resourcify.download.mismatch")
+        source.copyTo(stage, overwrite = true)
+        if (!expected.equals(Utils.getSha1(stage), true)) throw Invalid("resourcify.download.mismatch")
     }
 
     fun validate(file: File, type: ProjectType) {

@@ -80,3 +80,14 @@ interface IService {
         minecraftVersion: String?,
     ): CompletableFuture<Map<File, IVersion?>>
 }
+
+/** Optional provider capability. Called on a worker and always verified against the local SHA-1. */
+interface ExactFileLookup {
+    fun findExactFile(file: File): IVersion?
+}
+
+/** Keep the existing add-on map contract while explaining omitted files to the updater. */
+internal class UpdateResults : LinkedHashMap<File, IVersion?>() {
+    val unmatchedProjects = mutableMapOf<File, String>()
+    val failed = mutableSetOf<File>()
+}

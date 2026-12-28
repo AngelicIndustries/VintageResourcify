@@ -22,6 +22,7 @@ enum class PackCompatibility(val label: String) {
                 Platform.getMcVersion() !in versions -> DIFFERENT_VERSION
                 type == ProjectType.IRIS_SHADER && "optifine" in loaders && "iris" !in loaders -> DIFFERENT_LOADER
                 type == ProjectType.OPTIFINE_SHADER && "iris" in loaders && "optifine" !in loaders -> DIFFERENT_LOADER
+                file.getVersionType() == VersionType.UNKNOWN -> UNKNOWN
                 !allowPrereleases && file.getVersionType() != VersionType.RELEASE -> PRERELEASE
                 else -> MATCH
             }
