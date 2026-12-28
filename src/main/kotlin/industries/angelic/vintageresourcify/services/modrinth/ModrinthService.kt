@@ -26,6 +26,16 @@ import java.net.URL
 import java.time.Instant
 import java.util.concurrent.CompletableFuture
 
+/** The Any track follows publication time across all Minecraft versions. */
+internal fun latestModrinthUpdate(
+    versions: List<ModrinthVersion>, installed: ModrinthVersion, installedHash: String,
+): ModrinthVersion? {
+    fun date(file: ModrinthVersion) = runCatching { Instant.parse(file.getReleaseDate()) }.getOrDefault(Instant.EPOCH)
+
+    val latest = versions.maxByOrNull(::date) ?: return null
+    return latest.takeIf { it.getSha1() != installedHash && date(it).isAfter(date(installed)) }
+}
+
 open class ModrinthApiService(
     private val serviceName: String,
     internal val apiUrl: String,
@@ -206,14 +216,7 @@ open class ModrinthApiService(
                     ?.filter { it.hasFile() && loader in it.getLoaders() }
                     ?: error("Failed to fetch project versions")
             }
-            val currentDate = runCatching { Instant.parse(current.getReleaseDate()) }.getOrNull()
-            val candidate = versions.maxByOrNull {
-                runCatching { Instant.parse(it.getReleaseDate()) }.getOrDefault(Instant.EPOCH)
-            }?.takeIf {
-                it.getSha1() != hash && (currentDate == null ||
-                    runCatching { Instant.parse(it.getReleaseDate()).isAfter(currentDate) }.getOrDefault(true))
-            }
-            localFile to candidate
+            localFile to latestModrinthUpdate(versions, current, hash)
         }.toMap()
     }
 

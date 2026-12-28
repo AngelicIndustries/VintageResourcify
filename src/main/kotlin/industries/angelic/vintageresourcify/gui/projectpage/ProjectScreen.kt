@@ -39,6 +39,7 @@ import industries.angelic.vintageresourcify.gui.CloseButtonDrawable
 import industries.angelic.vintageresourcify.gui.CLOSE_BUTTON_RIGHT
 import industries.angelic.vintageresourcify.gui.CLOSE_BUTTON_SIZE
 import industries.angelic.vintageresourcify.gui.CLOSE_BUTTON_TOP
+import industries.angelic.vintageresourcify.gui.SingleLineText
 import industries.angelic.vintageresourcify.gui.ResourcifyStyle
 import industries.angelic.vintageresourcify.gui.ResourcifyScreen
 import industries.angelic.vintageresourcify.gui.closeLikeEscape
@@ -909,24 +910,18 @@ class ProjectScreen(
         .coerceAtMost(maxGalleryButtonLeft)
     val globeButtonLeft = galleryButtonLeft + GALLERY_BUTTON_SIZE + GALLERY_BUTTON_GAP
     val authorLineWidth = (galleryButtonLeft - textLeft - GALLERY_BUTTON_GAP).coerceAtLeast(20)
-    val displayedAuthorText = if (font.getStringWidth(authorText) <= authorLineWidth) {
-        authorText
-    } else {
-        font.trimStringToWidth(authorText, (authorLineWidth - font.getStringWidth("...")).coerceAtLeast(0)) + "..."
-    }
     installedProject[0] = installedEntries().isNotEmpty()
-    val header = TextWidget(IKey.dynamic {
-        if (installedProject[0]) {
-            "§l${project.getName()}§r §7(${localize("resourcify.version.installed")})§r"
-        } else {
-            "§l${project.getName()}§r"
-        }
-    }).scale(1.5f)
-        .top(GUTTER).left(textLeft)
+    val header = SingleLineText(project.getName(), bold = true)
+        .scale(1.5f)
+        .top(GUTTER).left(textLeft).right(CLOSE_BUTTON_RIGHT + CLOSE_BUTTON_SIZE + 6).height(14)
         .color(accent)
-    val authorLine = TextWidget(IKey.str(displayedAuthorText))
+    val authorLine = SingleLineText(authorText)
         .top(GUTTER + 16).left(textLeft).width(authorLineWidth).height(12)
         .color(authorInfoColor)
+    val installedLabel = TextWidget(IKey.dynamic {
+        if (installedProject[0]) localize("resourcify.version.installed") else ""
+    }).top(GUTTER + 16).left(verColLeft).width(verColW).height(12)
+        .color(style.accent)
     // Long summaries should scroll rather than overflow the header strip.
     // Wrap in a SimpleList so vertical scroll kicks in when content > 28px.
     val summaryWidth = (galleryButtonLeft - textLeft - GALLERY_BUTTON_GAP).coerceAtLeast(20)
@@ -1336,6 +1331,7 @@ class ProjectScreen(
         .child(projectIcon)
         .child(header)
         .child(authorLine)
+        .child(installedLabel)
         .child(summaryList)
         .child(descriptionList)
         .child(galleryButton)

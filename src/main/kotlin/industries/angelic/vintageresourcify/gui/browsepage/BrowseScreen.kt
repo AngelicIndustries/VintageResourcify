@@ -41,6 +41,7 @@ import industries.angelic.vintageresourcify.gui.openConfigScreen
 import industries.angelic.vintageresourcify.gui.CLOSE_BUTTON_RIGHT
 import industries.angelic.vintageresourcify.gui.CLOSE_BUTTON_SIZE
 import industries.angelic.vintageresourcify.gui.CLOSE_BUTTON_TOP
+import industries.angelic.vintageresourcify.gui.SingleLineText
 import industries.angelic.vintageresourcify.gui.ResourcifyStyle
 import industries.angelic.vintageresourcify.gui.ResourcifyScreen
 import industries.angelic.vintageresourcify.gui.closeLikeEscape
@@ -66,7 +67,6 @@ import industries.angelic.vintageresourcify.util.ShaderGuiHelper
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.GuiScreen
 import net.minecraft.client.gui.ScaledResolution
-import net.minecraft.util.EnumChatFormatting
 import org.lwjgl.input.Keyboard
 import java.io.File
 
@@ -729,51 +729,21 @@ private fun buildCard(
     } else {
         if (rawSummary.length > 130) rawSummary.take(127) + "..." else rawSummary
     }
-    // Title: hard single-line. .height(10) doesn't stop TextWidget from
-    // wrapping a long title onto a second line that collides with the author
-    // row, so trim explicitly. Bold glyphs are ~1px wider, so we measure
-    // against the bold-formatted string.
     val installed = InstalledPackLookup.projectEntries(type, packsFolder, platformId, project.getId()).isNotEmpty()
-    val installedLabel = "(${localize("resourcify.version.installed")})"
-    val installedWidth = if (installed) (fr?.getStringWidth(installedLabel) ?: installedLabel.length * 6) + 4 else 0
-    val rawTitle = project.getName()
-    val titleNameWidth = (summaryW - installedWidth).coerceAtLeast(20)
-    val titleName = if (fr != null && fr.getStringWidth("§l$rawTitle") > titleNameWidth) {
-        fr.trimStringToWidth("§l$rawTitle", (titleNameWidth - fr.getStringWidth("...")).coerceAtLeast(20))
-            .removePrefix("§l") + "..."
-    } else rawTitle
-    // Author + downloads: same hard single-line treatment as the title. The
-    // row uses a dynamic color so it stays readable on the hovered card.
+    val installedLabel = localize("resourcify.version.installed")
+    val installedWidth = (fr.getStringWidth(installedLabel) + 1).coerceAtMost(summaryW / 2)
+    val authorRight = INNER_PAD + if (installed) installedWidth + 6 else 0
     val rawAuthor = localize(
         "resourcify.browse.project_stats",
         project.getAuthor(),
         project.getDownloads().formatCompact(),
     )
-    val authorLine = if (fr != null && fr.getStringWidth(rawAuthor) > summaryW) {
-        fr.trimStringToWidth(rawAuthor, (summaryW - fr.getStringWidth("...")).coerceAtLeast(20)) + "..."
-    } else rawAuthor
     // Vertically center the icon and right-side text column inside the
     // CARD_HEIGHT box. The text column is 36px tall (title 10 + author 9 +
     // summary 17), centered.
     val iconTop = (CARD_HEIGHT - ICON_SIZE) / 2
     val textBlockH = 36
     val textTop = (CARD_HEIGHT - textBlockH) / 2
-    val installedWidget = TextWidget(IKey.str(installedLabel))
-        .height(10)
-        .color(style.textSecondary)
-        .alignment(com.cleanroommc.modularui.utils.Alignment.CenterLeft)
-    installedWidget.setEnabled(installed)
-    val titleLine = Flow.row()
-        .top(textTop).left(textLeft).right(INNER_PAD).height(10)
-        .childPadding(4)
-        .collapseDisabledChild()
-        .child(
-            TextWidget(IKey.str(titleName).style(EnumChatFormatting.BOLD))
-                .height(10).maxWidth(titleNameWidth)
-                .color(style.textPrimary)
-                .alignment(com.cleanroommc.modularui.utils.Alignment.CenterLeft)
-        )
-        .child(installedWidget)
     val content = NonHoverableContainer()
         .widthRel(1f).heightRel(1f)
         .sodiumTransparent()
@@ -781,13 +751,23 @@ private fun buildCard(
             AsyncIcon(project.getIconUrl(), ICON_SIZE)
                 .top(iconTop).left(INNER_PAD)
         )
-        .child(titleLine)
         .child(
-            TextWidget(IKey.str(authorLine))
-                .top(textTop + 11).left(textLeft).right(INNER_PAD).height(9)
-                .color { if (card.isHovering) style.textSecondaryHover else style.textSecondary }
-                .alignment(com.cleanroommc.modularui.utils.Alignment.CenterLeft)
+            SingleLineText(project.getName(), bold = true)
+                .top(textTop).left(textLeft).right(INNER_PAD).height(10)
+                .color(style.textPrimary)
         )
+        .child(
+            SingleLineText(rawAuthor)
+                .top(textTop + 11).left(textLeft).right(authorRight).height(9)
+                .color { if (card.isHovering) style.textSecondaryHover else style.textSecondary }
+        )
+        .apply {
+            if (installed) child(
+                SingleLineText(installedLabel)
+                    .top(textTop + 11).right(INNER_PAD).width(installedWidth).height(9)
+                    .color(style.accent)
+            )
+        }
         .child(
             TextWidget(IKey.str(summary))
                 .top(textTop + 22).left(textLeft).right(INNER_PAD).height(textBlockH - 22)

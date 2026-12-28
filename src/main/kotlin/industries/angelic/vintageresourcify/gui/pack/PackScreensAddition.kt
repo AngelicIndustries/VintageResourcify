@@ -893,7 +893,7 @@ object PackScreensAddition {
         val compatibility = PackCompatibility.assess(settingsType ?: return, candidate, settingsEntry?.allowPrereleases == true)
         val safe = compatibility == PackCompatibility.MATCH
         fr.drawString(
-            trimToWidth(fr, candidate.getVersionType().localizedName + " - " + localize(compatibility.label), layout.contentW - 16),
+            trimToWidth(fr, localize(compatibility.label) + " - " + candidate.getVersionType().localizedName, layout.contentW - 16),
             x,
             y + 29,
             if (safe) style.accent else 0xFFFFC266.toInt(),
@@ -1929,9 +1929,9 @@ object PackScreensAddition {
                 UpdateDisposition.REVIEW -> entry.version?.let {
                     val reason = PackCompatibility.assess(panelType ?: return "", it, entry.localEntry.allowPrereleases)
                     val summary = if (reason == PackCompatibility.DIFFERENT_VERSION) {
-                        localize("resourcify.pack_updates.needs_review", minecraftVersionsLabel(it.getMinecraftVersions()))
+                        localize("resourcify.pack_updates.needs_review", minecraftVersionsLabel(it.getMinecraftVersions()), Platform.getMcVersion())
                     } else localize(reason.label)
-                    it.getVersionType().localizedName + " - " + summary
+                    summary + " - " + it.getVersionType().localizedName
                 }.orEmpty()
                 UpdateDisposition.SAFE -> fileSizeLabel(entry.version?.getFileSize())
             }
@@ -1967,7 +1967,7 @@ object PackScreensAddition {
         return when {
             number.isNullOrBlank() -> name
             name.isBlank() -> number
-            name == number -> name
+            name.contains(number, ignoreCase = true) -> name
             else -> "$name ($number)"
         }
     }
