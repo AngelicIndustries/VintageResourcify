@@ -7,10 +7,11 @@ import net.darkhax.curseforgegradle.TaskPublishCurseForge
 import org.gradle.api.DefaultTask
 import org.gradle.api.artifacts.dsl.RepositoryHandler
 import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
-import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.InputFiles
 import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
@@ -21,9 +22,9 @@ import org.gradle.jvm.tasks.Jar
 
 abstract class GenerateCurseForgeMcmodInfoTask : DefaultTask() {
 
-    @get:InputFile
+    @get:InputFiles
     @get:PathSensitive(PathSensitivity.RELATIVE)
-    abstract val inputFile: RegularFileProperty
+    abstract val inputFile: ConfigurableFileCollection
 
     @get:OutputFile
     abstract val outputFile: RegularFileProperty
@@ -33,7 +34,7 @@ abstract class GenerateCurseForgeMcmodInfoTask : DefaultTask() {
 
     @TaskAction
     fun generate() {
-        val parsed = JsonSlurper().parse(inputFile.get().asFile) as MutableMap<*, *>
+        val parsed = JsonSlurper().parse(inputFile.singleFile) as MutableMap<*, *>
         val modList = parsed["modList"] as? List<*> ?: emptyList<Any>()
         val message = limitedMessage.get()
 
@@ -158,10 +159,8 @@ tasks.named<JavaCompile>(curseForgeReplacementSourceSet.compileJavaTaskName).con
 
 val curseForgeMcmodInfoFile = layout.buildDirectory.file("generated/curseforgeResources/mcmod.info")
 val generateCurseForgeMcmodInfo = tasks.register<GenerateCurseForgeMcmodInfoTask>("generateCurseForgeMcmodInfo") {
-    val processedMcmodInfo = layout.buildDirectory.file("resources/main/mcmod.info")
-
-    dependsOn(tasks.named("processResources"))
-    inputFile.set(processedMcmodInfo)
+    // The expanded mcmod.info, from processMcmodInfo on gtnhgradle 2.0.36 and newer and from processResources before
+    inputFile.from(mainSourceSet.output.asFileTree.matching { include("mcmod.info") })
     outputFile.set(curseForgeMcmodInfoFile)
     limitedMessage.set(curseForgeLimitedMessage)
 }
