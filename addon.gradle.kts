@@ -88,19 +88,22 @@ gradle.allprojects {
     buildscript.repositories.keepAngelicMavenFirst()
 }
 
-// commonmark 0.22+ targets Java 11. Transform only this dependency to Java 8;
+// commonmark 0.22+ targets Java 11. Transform these dependencies to Java 8;
 // VintageResourcify itself stays on the normal Jabel/Java 8 build path.
 plugins.apply(xyz.wagyourtail.jvmdg.gradle.JVMDowngraderPlugin::class.java)
 val downgradedCommonmark = configurations.create("downgradedCommonmark") {
     isCanBeConsumed = false
     isCanBeResolved = true
 }
-dependencies.add(downgradedCommonmark.name, "org.commonmark:commonmark:0.29.0")
+for (module in listOf("commonmark", "commonmark-ext-gfm-tables")) {
+    val coordinate = "org.commonmark:$module:0.29.0"
+    dependencies.add(downgradedCommonmark.name, coordinate)
+    dependencies.add("compileOnly", coordinate)
+}
 extensions.configure<xyz.wagyourtail.jvmdg.gradle.JVMDowngraderExtension>("jvmdg") {
     downgradeTo.set(JavaVersion.VERSION_1_8)
-    dg(downgradedCommonmark, shade = false)
+    dg(downgradedCommonmark, shade = true)
 }
-dependencies.add("compileOnly", "org.commonmark:commonmark:0.29.0")
 dependencies.add("shadowImplementation", files(downgradedCommonmark))
 
 val curseForgeLimitedMessage =

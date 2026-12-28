@@ -46,6 +46,20 @@ class LocalIndexRenameTest {
         assertNull(index.lookupByFileName(file)!!.updateTrack)
     }
 
+    @Test fun deletingNestedPackPreservesTheSameNamedRootCopy() {
+        val root = temporary.newFolder()
+        val original = File(root, "same.zip").apply { writeText("original") }
+        val nested = File(root, "folder/same.zip").apply { parentFile.mkdirs(); writeText("other") }
+        val index = LocalIndex.forFolder(root)
+        index.record(original, "modrinth", "root")
+        index.record(nested, "modrinth", "nested")
+        assertEquals(2, index.listEntries().size)
+        assertTrue(nested.delete())
+        index.remove(nested)
+        assertEquals("root", index.listEntries().single().projectId)
+        assertEquals("original", original.readText())
+    }
+
     @Test fun renameKeepsEveryUpdatePreferenceAndIdentity() {
         val root = temporary.newFolder("packs")
         val folder = File(root, "Folder").apply { mkdir() }

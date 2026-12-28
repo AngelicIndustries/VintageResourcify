@@ -76,7 +76,6 @@ internal object PackDropOverlay {
     private const val PANEL_MARGIN = 10
     private const val PANEL_PADDING = 10
     private const val ZONE_HEIGHT = 44
-    private const val OVERLAY_SCRIM = 0x66000000
 
     private var overlayOpen = false
     private val pendingFiles = mutableListOf<File>()
@@ -180,22 +179,13 @@ internal object PackDropOverlay {
         val height = screen.height
         val font = Minecraft.getMinecraft().fontRenderer
         val hovered = isDropInside(screen)
-        val style = ResourcifyStyle.palette("default")
-        Gui.drawRect(0, 0, width, height, OVERLAY_SCRIM)
+        val style = ResourcifyStyle.palette
+        Gui.drawRect(0, 0, width, height, style.overlayScrim)
         val panel = panelBounds(width, height)
-        Gui.drawRect(panel.x, panel.y, panel.x + panel.width, panel.y + panel.height, style.panel)
-        font.drawString(title(type), panel.x + PANEL_PADDING, panel.y + 8, style.textPrimary, false)
+        Gui.drawRect(panel.x, panel.y, panel.x + panel.width, panel.y + panel.height, style.panelRaised)
+        font.drawString("§l" + title(type), panel.x + PANEL_PADDING, panel.y + 8, style.textPrimary, false)
         val bounds = zoneBounds(width, height)
-        Gui.drawRect(
-            bounds.x,
-            bounds.y,
-            bounds.x + bounds.width,
-            bounds.y + bounds.height,
-            if (hovered) style.buttonHover else style.panelInset,
-        )
-        if (hovered) {
-            Gui.drawRect(bounds.x, bounds.y + bounds.height - 1, bounds.x + bounds.width, bounds.y + bounds.height, style.accent)
-        }
+        ResourcifyStyle.drawControl(style, bounds.x, bounds.y, bounds.width, bounds.height, hovered, idle = style.panelInset)
         screen.drawCenteredString(
             font,
             I18n.format("resourcify.drop.subtitle"),

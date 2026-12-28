@@ -70,18 +70,23 @@ object IrisHelper {
         }
     }
 
-    fun enableShaderPack(file: File): Boolean {
+    fun enableShaderPack(file: File): Boolean = selectShaderPack(file.name)
+
+    fun reloadAfterDelete(file: File): Boolean =
+        if (isShaderPackEnabled(file)) selectShaderPack("") else reload()
+
+    private fun selectShaderPack(name: String): Boolean {
         val cls = irisClass ?: return false
         return try {
             val config = cls.getDeclaredMethod("getIrisConfig").invoke(null)
-            config.javaClass.getDeclaredMethod("setShaderPackName", String::class.java).invoke(config, file.name)
+            config.javaClass.getDeclaredMethod("setShaderPackName", String::class.java).invoke(config, name)
             config.javaClass.getDeclaredMethod("setShadersEnabled", Boolean::class.javaPrimitiveType)
-                .invoke(config, true)
+                .invoke(config, name.isNotEmpty())
             config.javaClass.getDeclaredMethod("save").invoke(config)
             cls.getDeclaredMethod("reload").invoke(null)
             true
         } catch (e: Throwable) {
-            VintageResourcify.LOG.warn("Failed to enable shader pack {}", file.name, e)
+            VintageResourcify.LOG.warn("Failed to select shader pack {}", name, e)
             false
         }
     }

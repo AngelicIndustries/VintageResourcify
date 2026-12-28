@@ -73,6 +73,10 @@ class MarkdownParagraph(
         val toks = mutableListOf<Tok>()
         for (run in runs) {
             val color = if (run.linkUrl != null) theme.link else theme.text
+            if (run.text == "\n") {
+                toks.add(Tok("\n", false, run.styles, color, null))
+                continue
+            }
             val parts = run.text.split(' ')
             for ((i, p) in parts.withIndex()) {
                 if (i > 0) toks.add(Tok(" ", true, run.styles, color, run.linkUrl))
@@ -85,6 +89,12 @@ class MarkdownParagraph(
         var i = 0
         while (i < toks.size) {
             val t = toks[i]
+            if (t.text == "\n") {
+                x = 0
+                y += lineHeight
+                i++
+                continue
+            }
             if (t.isSpace) {
                 if (x > 0) x += widthOf(fr, t.styles, " ")
                 i++

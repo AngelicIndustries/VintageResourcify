@@ -136,7 +136,7 @@ class LocalIndex private constructor(private val folder: File) {
         previous: Entry?, sha: String?, label: String? = null,
     ) {
         val key = keyFor(file)
-        data.entries.removeAll { it.fileName == key || (key != file.name && it.fileName == file.name) }
+        forgetFile(file, key)
         data.entries.add(
             Entry(
                 fileName = key,
@@ -237,9 +237,13 @@ class LocalIndex private constructor(private val folder: File) {
 
     @Synchronized
     fun remove(target: File) {
-        val key = keyFor(target)
-        val changed = data.entries.removeAll { it.fileName == key || (key != target.name && it.fileName == target.name) }
-        if (changed) save()
+        if (forgetFile(target, keyFor(target))) save()
+    }
+
+    private fun forgetFile(target: File, key: String): Boolean {
+        // A legacy bare name can belong to a nested ZIP, but a real root copy owns its own record.
+        val legacy = key != target.name && !File(folder, target.name).exists()
+        return data.entries.removeAll { it.fileName == key || (legacy && it.fileName == target.name) }
     }
 
     /**

@@ -18,15 +18,11 @@
 package industries.angelic.vintageresourcify.gui.browsepage
 
 import com.cleanroommc.modularui.api.drawable.IKey
-import com.cleanroommc.modularui.api.layout.IViewport
-import com.cleanroommc.modularui.api.layout.IViewportStack
 import com.cleanroommc.modularui.api.widget.IWidget
 import com.cleanroommc.modularui.factory.ClientGUI
 import com.cleanroommc.modularui.screen.ModularPanel
 import com.cleanroommc.modularui.screen.ModularScreen
-import com.cleanroommc.modularui.utils.HoveredWidgetList
 import com.cleanroommc.modularui.widgets.ButtonWidget
-import com.cleanroommc.modularui.widgets.ListWidget
 import com.cleanroommc.modularui.widgets.TextWidget
 import com.cleanroommc.modularui.widget.ParentWidget
 import com.cleanroommc.modularui.widgets.layout.Flow
@@ -48,8 +44,12 @@ import industries.angelic.vintageresourcify.gui.ResourcifyScreen
 import industries.angelic.vintageresourcify.gui.closeLikeEscape
 import industries.angelic.vintageresourcify.gui.projectpage.ProjectScreen
 import industries.angelic.vintageresourcify.gui.sodiumButton
-import industries.angelic.vintageresourcify.gui.sodiumScrollbars
-import industries.angelic.vintageresourcify.gui.sodiumSelectorItem
+import industries.angelic.vintageresourcify.gui.sodiumTab
+import industries.angelic.vintageresourcify.gui.SodiumList
+import industries.angelic.vintageresourcify.gui.ChoiceMenu
+import industries.angelic.vintageresourcify.gui.SELECTOR_HEIGHT
+import industries.angelic.vintageresourcify.gui.selectorText
+import industries.angelic.vintageresourcify.gui.OPTION_HEIGHT
 import industries.angelic.vintageresourcify.gui.sodiumSurface
 import industries.angelic.vintageresourcify.gui.sodiumTextField
 import industries.angelic.vintageresourcify.gui.sodiumTransparent
@@ -67,29 +67,11 @@ import industries.angelic.vintageresourcify.util.MultiThreading
 import industries.angelic.vintageresourcify.util.ShaderGuiHelper
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.GuiScreen
-import net.minecraft.client.gui.ScaledResolution
 import org.lwjgl.input.Keyboard
 import java.io.File
 
 // F-bounded self-types in Kotlin need a concrete subclass.
 private class SimpleButton : ButtonWidget<SimpleButton>()
-private class SimpleList : ListWidget<IWidget, SimpleList>() {
-    init {
-        sodiumScrollbars()
-    }
-}
-
-private class ChildPassthroughList : ListWidget<IWidget, ChildPassthroughList>() {
-    init {
-        sodiumScrollbars()
-    }
-
-    override fun getWidgetsAt(stack: IViewportStack, widgets: HoveredWidgetList, x: Int, y: Int) {
-        if (widgets.peek() === this && hasChildren()) {
-            IViewport.getChildrenAt(this, stack, widgets, x, y)
-        }
-    }
-}
 private class Container : ParentWidget<Container>()
 private class NonHoverableContainer : ParentWidget<NonHoverableContainer>() {
     override fun canHover(): Boolean = false
@@ -108,12 +90,7 @@ class BrowseScreen(
     sourceParent: GuiScreen?,
 ) : ResourcifyScreen({ context ->
     val navigation = context.screen as ResourcifyScreen
-    var versionPopup: IWidget? = null
-    navigation.dismissPopup = {
-        val open = versionPopup?.isEnabled == true
-        if (open) versionPopup?.setEnabled(false)
-        open
-    }
+    val mainPanel = ModularPanel.defaultPanel("vintage-resourcify-browse")
     // Type, service, sort and folder are all "var" because the user can flip
     // between resource packs and shaders via the top tab row without leaving
     // the screen. Cards capture the current type/folder at construction time;
@@ -123,7 +100,9 @@ class BrowseScreen(
     var defaultSortKey = service.getSortOptions().keys.firstOrNull() ?: ""
     var packsFolder = initialFolder
 
-    val style = ResourcifyStyle.palette(Config.instance.markdownTheme)
+    val style = ResourcifyStyle.palette
+    val choices = ChoiceMenu(mainPanel, style)
+    navigation.resizeContent = { _, _ -> choices.dismiss() }
 
     var triggerSearch: (() -> Unit)? = null
     val searchBox = object : TextFieldWidget() {
@@ -135,11 +114,8 @@ class BrowseScreen(
             return super.onKeyPressed(character, keyCode)
         }
     }.sodiumTextField(style).hintText(localize("resourcify.browse.search.placeholder"))
-    val resultsList = ChildPassthroughList()
-    val filtersList = SimpleList()
-    // Holds the "Filters" + "Minecraft version" labels and the actual
-    // DropDownMenu, OUTSIDE of filtersList so the dropdown's open menu
-    // can render over the scroll list without ViewPort clipping issues.
+    val resultsList = SodiumList()
+    val filtersList = SodiumList()
     val versionDropdownHolder = Container()
     // Pagination state. Modrinth and CurseForge both return one page per
     // search call (Modrinth: 20 per page); we append additional pages on
@@ -294,18 +270,12 @@ class BrowseScreen(
     // Keep "Resource Packs" on a single line at default font scale.
     val shadersAvailable = Config.instance.shaderPacksEnabled
     val packsTab = SimpleButton().size(112, 18)
-        .sodiumButton(style) { currentType == ProjectType.RESOURCE_PACK }
+        .sodiumTab(style) { currentType == ProjectType.RESOURCE_PACK }
     val shadersTab = SimpleButton().size(112, 18)
-        .sodiumButton(style) { currentType == ProjectType.IRIS_SHADER }
+        .sodiumTab(style) { currentType == ProjectType.IRIS_SHADER }
 
-    fun tabLabel(label: String, selected: Boolean): String =
-        if (selected) "§f§n$label§r" else "§7$label§r"
-
-    fun refreshTabLabels() {
-        packsTab.overlay(IKey.str(tabLabel(localize("resourcify.browse.tab.resource_packs"), currentType == ProjectType.RESOURCE_PACK)))
-        shadersTab.overlay(IKey.str(tabLabel(localize("resourcify.browse.tab.shaders"), currentType == ProjectType.IRIS_SHADER)))
-    }
-    refreshTabLabels()
+    packsTab.overlay(IKey.str(localize("resourcify.browse.tab.resource_packs")))
+    shadersTab.overlay(IKey.str(localize("resourcify.browse.tab.shaders")))
 
     // Compact pill: a centered overlay label that reflects selection state.
     // We localize at display time so services can hand back raw i18n keys
@@ -319,11 +289,11 @@ class BrowseScreen(
     ): SimpleButton {
         // Right margin clears the filtersList scrollbar (~6px); without it,
         // the pill's right edge paints under the scroll track.
-        val btn = SimpleButton().left(0).right(7).height(12).margin(0, 0, 1, 1)
+        val btn = SimpleButton().left(0).right(7).height(OPTION_HEIGHT).margin(0, 0, 1, 1)
             .sodiumButton(style, isSelected)
         btn.overlay(IKey.dynamic {
             val resolved = industries.angelic.vintageresourcify.util.localizeOrDefault(displayName, displayName)
-            if (isSelected()) "§f§l$resolved§r" else "§7$resolved§r"
+            if (isSelected()) "\u00a7f\u00a7l$resolved\u00a7r" else "\u00a7f$resolved\u00a7r"
         })
         btn.onMousePressed { b -> if (b == 0) { onToggle(); loadPage(append = false); true } else false }
         return btn
@@ -353,124 +323,39 @@ class BrowseScreen(
             TextWidget(IKey.str("§l${localize("resourcify.browse.platform")}§r")).color(style.textPrimary).top(12).left(0).widthRel(1f).height(10)
         )
         val availableServices = ServiceRegistry.getServices(currentType)
-        val platformPopup = SimpleList()
-            .top(40).left(0).widthRel(1f).height(availableServices.size * 12 + 4)
-            .sodiumSurface(style.popup)
-        platformPopup.setEnabled(false)
-        val platformButton = SimpleButton().widthRel(1f).height(14).top(24).left(0)
-            .sodiumButton(style)
-        platformButton.overlay(IKey.dynamic { "${service.getName()}  v" })
-        platformButton.onMousePressed { b ->
-            if (b == 0) {
-                platformPopup.setEnabled(!platformPopup.isEnabled)
-                val panel = filtersList.panel
-                if (panel != null && panel.isValid) {
-                    com.cleanroommc.modularui.widget.WidgetTree.resizeInternal(panel.resizer(), false)
-                }
-                true
-            } else false
-        }
-        for (svc in availableServices) {
-            val opt = SimpleButton().widthRel(1f).height(12)
-                .sodiumSelectorItem(style) { svc === service }
-            opt.overlay(IKey.dynamic {
-                val n = svc.getName()
-                if (svc === service) "§f§l$n§r" else "§7$n§r"
-            })
-            opt.onMousePressed { b ->
-                if (b == 0) {
-                    if (svc !== service) {
-                        platformPopup.setEnabled(false)
-                        selectService(svc)
-                    } else {
-                        platformPopup.setEnabled(false)
-                        val panel = filtersList.panel
-                        if (panel != null && panel.isValid) {
-                            com.cleanroommc.modularui.widget.WidgetTree.resizeInternal(panel.resizer(), false)
-                        }
-                    }
-                    true
-                } else false
+        val platformButton = SimpleButton().widthRel(1f).height(SELECTOR_HEIGHT).top(24).left(0).sodiumButton(style)
+        platformButton.overlay(IKey.dynamic { selectorText(service.getName(), platformButton.area.w()) }).onMousePressed { b ->
+            if (b == 0) choices.show(platformButton, availableServices, service, { it.getName() }) {
+                if (it !== service) selectService(it)
             }
-            platformPopup.child(opt)
+            b == 0
         }
+        platformButton.tooltip().addLine(IKey.dynamic { service.getName() })
         versionDropdownHolder.child(platformButton)
-        versionDropdownHolder.child(platformPopup)
 
         versionDropdownHolder.child(
-            TextWidget(IKey.str("§l${localize("resourcify.browse.minecraft_version")}§r")).color(style.textPrimary).top(42).left(0).widthRel(1f).height(10)
+            TextWidget(IKey.str("§l${localize("resourcify.browse.minecraft_version")}§r")).color(style.textPrimary).top(46).left(0).widthRel(1f).height(10)
         )
 
-        // Custom dropdown: a label button + a hidden ListWidget popup. We
-        // roll our own rather than use MUI2's DropDownMenu because the
-        // deprecated DropDownMenu's internal wrapper subclasses ScrollWidget
-        // with null scroll data and never gains real scroll behaviour, so
-        // any version list past ~10 entries simply gets clipped. ListWidget
-        // does initialise scroll data in onInit, so this popup scrolls.
         val versionPlaceholder = TextWidget(IKey.str("§7${localize("resourcify.project.loading_versions")}§r")).color(style.textSecondary)
-            .top(54).left(0).widthRel(1f).height(14)
+            .top(58).left(0).widthRel(1f).height(SELECTOR_HEIGHT)
         versionDropdownHolder.child(versionPlaceholder)
         val typeAtVersions = currentType
         val serviceAtVersions = service
         service.getMinecraftVersions().exceptionally { emptyMap() }.thenAccept { versions ->
             Minecraft.getMinecraft().func_152344_a {
                 if (generation != filtersGeneration || typeAtVersions != currentType || serviceAtVersions !== service) return@func_152344_a
-                val ordered = LinkedHashMap<String, String>()
-                val mcv = Platform.getMcVersion()
-                ordered[mcv] = versions[mcv] ?: mcv
-                ordered[""] = localize("resourcify.project.any_version")
-                versions.forEach { (id, name) -> ordered.putIfAbsent(id, name) }
-                fun selectedId() = currentMcVersions.firstOrNull().orEmpty()
-                val popup = SimpleList()
-                    .top(70).left(0).widthRel(1f).height(135)
-                    .sodiumSurface(style.popup)
-                popup.setEnabled(false)
-                versionPopup = popup
-                val button = SimpleButton().widthRel(1f).height(14).top(54).left(0)
-                    .sodiumButton(style)
-                button.overlay(IKey.dynamic { "${ordered[selectedId()] ?: selectedId()}  v" })
-                button.onMousePressed { b ->
-                    if (b == 0) {
-                        popup.setEnabled(!popup.isEnabled)
-                        val panel = filtersList.panel
-                        if (panel != null && panel.isValid) {
-                            com.cleanroommc.modularui.widget.WidgetTree.resizeInternal(panel.resizer(), false)
-                        }
-                        true
-                    } else false
-                }
-                for ((id, name) in ordered) {
-                    val opt = SimpleButton().widthRel(1f).height(12)
-                        .sodiumSelectorItem(style) { selectedId() == id }
-                    opt.overlay(IKey.dynamic { if (selectedId() == id) "\u00a7f\u00a7l$name\u00a7r" else "\u00a77$name\u00a7r" })
-                    opt.onMousePressed { b ->
-                        if (b == 0) {
-                            currentMcVersions = listOfNotNull(id.takeIf { it.isNotEmpty() })
-                            popup.setEnabled(false)
-                            val panel = filtersList.panel
-                            if (panel != null && panel.isValid) {
-                                com.cleanroommc.modularui.widget.WidgetTree.resizeInternal(panel.resizer(), false)
-                            }
-                            loadPage(append = false)
-                            true
-                        } else false
-                    }
-                    popup.child(opt)
-                }
+                val current = Platform.getMcVersion()
+                val button = choices.versionSelector(
+                    versions + (current to (versions[current] ?: current)),
+                    { currentMcVersions.firstOrNull() },
+                ) { id ->
+                    currentMcVersions = listOfNotNull(id)
+                    loadPage(append = false)
+                }.top(58).left(0)
                 versionDropdownHolder.remove(versionPlaceholder)
                 versionDropdownHolder.child(button)
-                versionDropdownHolder.child(popup)
-                // The version button + popup were added after the platform
-                // popup, so they now paint on top of it (last child = topmost).
-                // Pull the platform popup back to the end so its open menu
-                // overlays the version dropdown instead of disappearing behind
-                // it.
-                versionDropdownHolder.remove(platformPopup)
-                versionDropdownHolder.child(platformPopup)
-                val panel = filtersList.panel
-                if (panel != null && panel.isValid) {
-                    com.cleanroommc.modularui.widget.WidgetTree.resizeInternal(panel.resizer(), false)
-                }
+                if (versionDropdownHolder.isValid) versionDropdownHolder.scheduleResize()
             }
         }
 
@@ -550,7 +435,6 @@ class BrowseScreen(
             ProjectType.IRIS_SHADER -> ShaderGuiHelper.getShaderpacksFolder()
             else -> Minecraft.getMinecraft().resourcePackRepository.dirResourcepacks
         }
-        refreshTabLabels()
         rebuildFilters()
         // Snap the sidebar back to top so the new type's filters are
         // visible from the first option (rather than wherever the user
@@ -633,13 +517,9 @@ class BrowseScreen(
             loadPage(append = false)
         }
     }
-    // versionDropdownHolder sits at the top of the sidebar slot. The
-    // dropdown's open menu paints downward and over the categories list;
-    // by keeping it OUTSIDE the scrollable filtersList we avoid scroll-
-    // viewport clipping. filtersList starts below it.
-    versionDropdownHolder.top(50).left(10).width(120).height(72)
+    versionDropdownHolder.top(50).left(10).width(120).height(58 + SELECTOR_HEIGHT)
         .sodiumTransparent()
-    filtersList.top(124).left(10).width(120).bottom(10)
+    filtersList.top(50 + 58 + SELECTOR_HEIGHT + 6).left(10).width(120).bottom(10)
         .sodiumTransparent()
     resultsList.top(50).left(140).right(10).bottom(10)
         .sodiumTransparent()
@@ -647,19 +527,36 @@ class BrowseScreen(
     rebuildFilters()
     loadPage(append = false)
 
-    ModularPanel.defaultPanel("vintage-resourcify-browse")
-        .full()
+    mainPanel.full()
         .sodiumSurface(style.screenScrim)
         .child(tabRow)
         .child(searchRow)
         .child(filtersList)
         .child(resultsList)
-        // versionDropdownHolder is declared LAST so its open dropdown menu
-        // paints over filtersList instead of being hidden behind it.
         .child(versionDropdownHolder)
         .child(configButton)
         .child(closeButton)
 })
+
+/** Rewrap at the final widget width, including after a live GUI-scale change. */
+private class CardSummary(text: String) : TextWidget<CardSummary>(IKey.str(text)) {
+    private val source = text.replace('\n', ' ').replace('\r', ' ')
+    private var displayed = source
+
+    override fun postResize() {
+        super.postResize()
+        val font = Minecraft.getMinecraft().fontRenderer
+        val width = area.paddedWidth().coerceAtLeast(12)
+        @Suppress("UNCHECKED_CAST")
+        val lines = font.listFormattedStringToWidth(source, width) as List<String>
+        displayed = if (lines.size <= 2) source else {
+            val second = font.trimStringToWidth(lines[1] + " " + lines[2], width - font.getStringWidth("..."))
+            lines[0] + "\n" + second.trimEnd() + "..."
+        }
+    }
+
+    override fun checkString(): String = displayed
+}
 
 /** Project result card: thumbnail + title + author + summary, clickable. */
 private fun buildCard(
@@ -712,38 +609,11 @@ private fun buildCard(
         } else false
     }
     val textLeft = INNER_PAD + ICON_SIZE + 10
-    // Truncate to two visual lines at the card's actual rendered width.
-    // listFormattedStringToWidth wraps to the column width; if it returns
-    // more than 2 lines, keep the first two and ellipsize the second.
-    val rawSummary = project.getSummary()
-    val mc = Minecraft.getMinecraft()
-    val sr = ScaledResolution(mc, mc.displayWidth, mc.displayHeight)
-    // Layout budget: panel uses .full(); filter sidebar takes left(10) +
-    // 120, then 10px gap, then the results list goes to right(10). Inside
-    // the list, scrollbar ~12, card uses INNER_PAD on each side, icon
-    // column + 10px gap before the text.
-    val resultsListWidth = sr.scaledWidth - (10 + 120 + 10) - 10
-    val summaryW = resultsListWidth - 12 - INNER_PAD * 2 - ICON_SIZE - 10
-    val fr = mc.fontRenderer
-    val summary = if (fr != null) {
-        @Suppress("UNCHECKED_CAST")
-        val wrapped = fr.listFormattedStringToWidth(rawSummary, summaryW.coerceAtLeast(40)) as List<String>
-        if (wrapped.size <= 2) {
-            wrapped.joinToString(" ")
-        } else {
-            val first = wrapped[0]
-            val secondTrimmed = fr.trimStringToWidth(
-                wrapped[1] + " " + wrapped[2],
-                (summaryW - fr.getStringWidth("...")).coerceAtLeast(20),
-            )
-            "$first $secondTrimmed..."
-        }
-    } else {
-        if (rawSummary.length > 130) rawSummary.take(127) + "..." else rawSummary
-    }
-    val installed = InstalledPackLookup.projectEntries(type, packsFolder, platformId, project.getId()).isNotEmpty()
-    val installedLabel = localize("resourcify.version.installed")
-    val installedWidth = (fr.getStringWidth(installedLabel) + 1).coerceAtMost(summaryW / 2)
+    val fr = Minecraft.getMinecraft().fontRenderer
+    val copies = InstalledPackLookup.projectFiles(type, packsFolder, platformId, project.getId())
+    val installed = copies.isNotEmpty()
+    val installedLabel = InstalledPackLookup.status(type, copies)
+    val installedWidth = (fr.getStringWidth(installedLabel) + 1).coerceAtMost(60)
     val authorRight = INNER_PAD + if (installed) installedWidth + 6 else 0
     val rawAuthor = localize(
         "resourcify.browse.project_stats",
@@ -781,8 +651,8 @@ private fun buildCard(
             )
         }
         .child(
-            TextWidget(IKey.str(summary))
-                .top(textTop + 22).left(textLeft).right(INNER_PAD).height(textBlockH - 22)
+            CardSummary(project.getSummary())
+                .top(textTop + 22).left(textLeft).right(INNER_PAD).height(18)
                 .color(style.textPrimary)
                 .alignment(com.cleanroommc.modularui.utils.Alignment.TopLeft)
         )

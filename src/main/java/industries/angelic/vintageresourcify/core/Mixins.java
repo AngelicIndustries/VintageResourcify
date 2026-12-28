@@ -11,6 +11,8 @@ public enum Mixins implements IMixins {
             "minecraft.AbstractResourcePackAccessor",
             "minecraft.GuiMainMenuAccessor",
             "minecraft.PackScreenAccessor",
+            "minecraft.SoundHandlerAccessor",
+            "minecraft.SoundManagerAccessor",
             "minecraft.MixinGuiScreen",
             "minecraft.MixinGuiScreenResourcePacks",
             "minecraft.ResourcePackEntryAccessor",
@@ -20,6 +22,7 @@ public enum Mixins implements IMixins {
         .addRequiredMod(TargetMod.ANGELICA)
         .addClientMixins(
             "angelica.MixinShaderPackScreen",
+            "angelica.MixinIrisGuiSlot",
             "angelica.MixinIrisShaderPackEntry",
             "angelica.MixinIrisShaderPackSelectionList")),
     SWANSONG_SHADER_SCREEN(new MixinBuilder("SwanSong's shader pack screen").setPhase(Phase.EARLY)

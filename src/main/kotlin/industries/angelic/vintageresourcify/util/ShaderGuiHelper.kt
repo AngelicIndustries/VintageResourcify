@@ -52,6 +52,12 @@ object ShaderGuiHelper {
         }
     }
 
+    fun reloadAfterDelete(file: File): Boolean = when (selectHost()) {
+        Host.SWANSONG -> SwanSongHelper.reload()
+        Host.IRIS -> IrisHelper.reloadAfterDelete(file)
+        null -> false
+    }
+
     fun enableShaderPack(file: File): Boolean {
         return when (selectHost()) {
             Host.SWANSONG -> SwanSongHelper.enableShaderPack(file)

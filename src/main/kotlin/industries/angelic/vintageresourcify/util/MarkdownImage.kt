@@ -27,11 +27,10 @@ import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.Gui
 import net.minecraft.client.gui.ScaledResolution
 import net.minecraft.client.renderer.texture.DynamicTexture
-import net.minecraft.util.ResourceLocation
+import net.minecraft.client.renderer.texture.TextureUtil
 import org.lwjgl.opengl.GL11
 import java.awt.image.BufferedImage
 import java.net.URL
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Block-level markdown image. Async-fetches the URL through [NetworkUtil] on
@@ -48,10 +47,12 @@ class MarkdownImage(
     private val linkUrl: String? = null,
     private val requestedWidth: Int? = null,
     private val requestedHeight: Int? = null,
+    private val alt: String = "",
+    private val color: Int = 0xffffff,
 ) : Widget<MarkdownImage>(), Interactable {
 
     private var requested = false
-    private var texture: ResourceLocation? = null
+    private var texture: DynamicTexture? = null
     private var imgW = 0
     private var imgH = 0
     private var failed = false
@@ -102,6 +103,11 @@ class MarkdownImage(
 
     override fun draw(context: ModularGuiContext, widgetTheme: WidgetThemeEntry<*>) {
         ensureRequested()
+        if (failed) {
+            val font = Minecraft.getMinecraft().fontRenderer
+            font.drawString(font.trimStringToWidth(alt, area.width), 0, 0, color)
+            return
+        }
         val rl = texture ?: return
         val w = imgW
         val h = imgH
@@ -117,7 +123,7 @@ class MarkdownImage(
         GL11.glEnable(GL11.GL_TEXTURE_2D)
         GL11.glEnable(GL11.GL_BLEND)
         GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA)
-        Minecraft.getMinecraft().textureManager.bindTexture(rl)
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, rl.glTextureId)
         GL11.glColor4f(1f, 1f, 1f, 1f)
         Gui.func_152125_a(0, 0, 0f, 0f, w, h, drawW, drawH, w.toFloat(), h.toFloat())
     }
@@ -153,13 +159,16 @@ class MarkdownImage(
             // PNGs (e.g. some imgur uploads) come back from the resize proxy
             // with broken pixel data and render blank. Fetching the original
             // is more reliable; we downscale at GL draw time.
-            url.getImageAsync().thenAccept { img ->
-                if (img == null) {
-                    failed = true
-                    return@thenAccept
+            val request = generation
+            url.getImageAsync().whenComplete { img, _ ->
+                Minecraft.getMinecraft().func_152344_a {
+                    if (isValid && generation == request) {
+                        if (img != null) adoptImage(img) else {
+                            failed = true
+                            scheduleResize()
+                        }
+                    }
                 }
-                Minecraft.getMinecraft()
-                    .func_152344_a { adoptImage(img) }
             }
         } catch (e: Exception) {
             VintageResourcify.LOG.warn("Failed to load markdown image {}", url, e)
@@ -169,9 +178,7 @@ class MarkdownImage(
 
     private fun adoptImage(img: BufferedImage) {
         try {
-            val dt = DynamicTexture(img)
-            val name = "vresourcify_md_${idCounter.incrementAndGet()}"
-            texture = Minecraft.getMinecraft().textureManager.getDynamicTextureLocation(name, dt)
+            texture = DynamicTexture(img)
             imgW = img.width
             imgH = img.height
             // Trigger an immediate relayout. Without this, MUI2 keeps using
@@ -196,7 +203,14 @@ class MarkdownImage(
         }
     }
 
-    companion object {
-        private val idCounter = AtomicInteger()
+    private var generation = 0
+
+    override fun dispose() {
+        generation++
+        texture?.let { TextureUtil.deleteTexture(it.glTextureId) }
+        texture = null
+        requested = false
+        failed = false
+        super.dispose()
     }
 }

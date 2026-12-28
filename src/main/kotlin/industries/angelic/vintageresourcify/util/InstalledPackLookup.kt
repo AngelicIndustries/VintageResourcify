@@ -9,6 +9,7 @@
 
 package industries.angelic.vintageresourcify.util
 
+import industries.angelic.vintageresourcify.platform.Platform
 import industries.angelic.vintageresourcify.services.IVersion
 import industries.angelic.vintageresourcify.services.ProjectType
 import java.io.File
@@ -18,6 +19,17 @@ object InstalledPackLookup {
 
     @Volatile internal var revision = 0
     data class Install(val folder: File, val file: File, val entry: LocalIndex.Entry)
+
+    fun enabled(type: ProjectType, file: File): Boolean = when (type) {
+        ProjectType.IRIS_SHADER, ProjectType.OPTIFINE_SHADER -> ShaderGuiHelper.isShaderPackEnabled(file)
+        else -> Platform.isResourcePackEnabled(file)
+    }
+
+    fun status(type: ProjectType, files: List<Install>): String = when {
+        files.isEmpty() -> ""
+        files.any { enabled(type, it.file) } -> localize("resourcify.download.enabled")
+        else -> localize("resourcify.version.downloaded")
+    }
 
     fun projectFiles(type: ProjectType, primaryFolder: File, platform: String, projectId: String): List<Install> =
         packFolders(type, primaryFolder).flatMap { folder ->

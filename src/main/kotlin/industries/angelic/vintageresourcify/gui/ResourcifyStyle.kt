@@ -1,7 +1,10 @@
 package industries.angelic.vintageresourcify.gui
 
 import com.cleanroommc.modularui.api.drawable.IDrawable
+import com.cleanroommc.modularui.api.layout.IViewport
+import com.cleanroommc.modularui.api.layout.IViewportStack
 import com.cleanroommc.modularui.api.widget.IWidget
+import com.cleanroommc.modularui.utils.HoveredWidgetList
 import com.cleanroommc.modularui.drawable.Rectangle
 import com.cleanroommc.modularui.screen.ModularPanel
 import com.cleanroommc.modularui.screen.ModularScreen
@@ -16,91 +19,74 @@ import com.cleanroommc.modularui.widgets.ButtonWidget
 import com.cleanroommc.modularui.widgets.ListWidget
 import com.cleanroommc.modularui.widgets.textfield.TextFieldWidget
 import cpw.mods.fml.common.eventhandler.SubscribeEvent
+import industries.angelic.angellib.gui.sodiumgui.SodiumGuiTheme
 import industries.angelic.vintageresourcify.VintageResourcify
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.Gui
 import org.lwjgl.input.Keyboard
-import industries.angelic.angellib.gui.sodiumgui.SodiumGuiTheme
 import java.util.function.Function
 
-/**
- * MUI-facing facade for the Sodium-like primitives in AngelLib.
- *
- * Keep screen code going through this object rather than hardcoding colors or
- * AngelLib classes directly. That leaves a small surface to move upstream once
- * the look is settled.
- */
+/** Shared colors and control states for the native pack screens and ModularUI. */
 object ResourcifyStyle {
-    const val SELECTOR_ITEM_IDLE = -0x1000000
-    const val SELECTOR_ITEM_HOVER = -0x00E6E6E6
     const val SODIUM_SCROLLBAR_WIDTH = 7
-    const val SODIUM_SCROLLBAR_TRACK = 0x96323232.toInt()
-    const val SODIUM_SCROLLBAR_THUMB = 0x96646464.toInt()
+    const val SODIUM_SCROLLBAR_TRACK = 0xFF101010.toInt()
+    const val SODIUM_SCROLLBAR_THUMB = 0xFFACACAC.toInt()
 
-    data class Palette(
-        val accent: Int,
-        val textPrimary: Int,
-        val textSecondary: Int,
-        val textSecondaryHover: Int,
-        val screenScrim: Int,
-        val panel: Int,
-        val panelRaised: Int,
-        val panelInset: Int,
-        val popup: Int,
-        val field: Int,
-        val fieldHover: Int,
-        val buttonIdle: Int,
-        val buttonHover: Int,
-        val buttonDisabled: Int,
-        val rowIdle: Int,
-        val rowHover: Int,
-        val rowSelected: Int,
-        val rowDisabled: Int,
-        val overlayScrim: Int,
-        val overlayScrimStrong: Int,
-        val progressBackground: Int,
-        val progressTrack: Int,
-        val progressFill: Int,
-    )
-
-    fun palette(themeName: String): Palette {
-        val sodium = SodiumGuiTheme.getDefault()
-        val accent = ensureAlpha(sodium.accentColor)
-        return Palette(
-            accent = accent,
-            textPrimary = 0xFFFFFFFF.toInt(),
-            textSecondary = 0xFFB7BEC8.toInt(),
-            textSecondaryHover = 0xFFFFFFFF.toInt(),
-            screenScrim = 0x00000000,
-            panel = 0x90000000.toInt(),
-            panelRaised = 0xD8000000.toInt(),
-            panelInset = 0x60000000,
-            popup = 0xEA000000.toInt(),
-            field = 0x90000000.toInt(),
-            fieldHover = 0xB0000000.toInt(),
-            buttonIdle = 0x90000000.toInt(),
-            buttonHover = 0xE0000000.toInt(),
-            buttonDisabled = 0x60000000,
-            rowIdle = 0x40000000,
-            rowHover = 0xE0000000.toInt(),
-            rowSelected = 0x90000000.toInt(),
-            rowDisabled = 0x30000000,
-            overlayScrim = 0xA0000000.toInt(),
-            overlayScrimStrong = 0xEA000000.toInt(),
-            progressBackground = 0x60000000,
-            progressTrack = 0x90000000.toInt(),
-            progressFill = accent,
-        )
+    class Palette {
+        val accent get() = SodiumGuiTheme.getDefault().accentColor
+        val textPrimary = 0xFFFFFFFF.toInt()
+        val textSecondary = 0xFFD0D0D0.toInt()
+        val textSecondaryHover = 0xFFFFFFFF.toInt()
+        val screenScrim = 0x90090909.toInt()
+        val panel = 0xE5111111.toInt()
+        val panelRaised = 0xFF181818.toInt()
+        val panelInset = 0xFF0C0C0C.toInt()
+        val lightPaper = 0xFFFAFBFC.toInt()
+        val popup = 0xFF868686.toInt()
+        val field = 0xFF151515.toInt()
+        val buttonEdge = 0xFF888888.toInt()
+        val buttonIdle = 0xFF3D3D3D.toInt()
+        val buttonHover = 0xFF585858.toInt()
+        val buttonDisabled = 0xFF272727.toInt()
+        val rowIdle = 0xFC202020.toInt()
+        val rowHover = 0xFF363636.toInt()
+        val rowSelected = 0xFF333333.toInt()
+        val rowDisabled = 0xFF161616.toInt()
+        val overlayScrim = 0x80090909.toInt()
+        val overlayScrimStrong = 0xDA090909.toInt()
+        val progressBackground = 0xFF0E0E0E.toInt()
+        val progressTrack = 0xFF404040.toInt()
+        val progressFill get() = accent
     }
+
+    val palette = Palette()
 
     fun rect(color: Int): IDrawable = Rectangle().color(color)
 
-    fun flat(color: Int, selected: () -> Boolean = { false }, accent: Int = 0): IDrawable = object : IDrawable {
+    fun drawControl(palette: Palette, x: Int, y: Int, w: Int, h: Int, hover: Boolean,
+                    selected: Boolean = false, enabled: Boolean = true, idle: Int = palette.buttonIdle) {
+        val fill = when {
+            !enabled -> palette.buttonDisabled
+            hover -> palette.buttonHover
+            selected -> palette.rowSelected
+            else -> idle
+        }
+        Gui.drawRect(x, y, x + w, y + h, fill)
+        val outlined = hover || idle == palette.buttonIdle
+        if (enabled && outlined) {
+            val edge = if (hover) palette.accent else palette.buttonEdge
+            Gui.drawRect(x, y, x + w, y + 1, edge)
+            Gui.drawRect(x, y + 1, x + 1, y + h, edge)
+            Gui.drawRect(x + w - 1, y + 1, x + w, y + h, edge)
+            Gui.drawRect(x, y + h - 1, x + w, y + h, edge)
+        }
+        if (enabled && selected) Gui.drawRect(x, y + h - 2, x + w, y + h, palette.accent)
+    }
+
+    fun control(palette: Palette, hover: Boolean, selected: () -> Boolean = { false },
+                idle: Int = palette.buttonIdle): IDrawable = object : IDrawable {
         override fun draw(context: GuiContext, x: Int, y: Int, width: Int, height: Int, widgetTheme: WidgetTheme) {
-            Gui.drawRect(x, y, x + width, y + height, color)
-            if (selected()) {
-                Gui.drawRect(x, y + height - 1, x + width, y + height, accent)
-            }
+            drawControl(palette, x, y, width, height, hover, selected(), idle = idle)
         }
     }
 
@@ -109,10 +95,6 @@ object ResourcifyStyle {
             Gui.drawRect(x, y, x + width, y + height, color())
         }
     }
-
-    private fun ensureAlpha(color: Int): Int {
-        return if (color and 0xFF000000.toInt() == 0) color or 0xFF000000.toInt() else color
-    }
 }
 
 object ResourcifyTooltipStyle {
@@ -120,6 +102,7 @@ object ResourcifyTooltipStyle {
 
     @SubscribeEvent
     fun onTooltipColor(event: RichTooltipEvent.Color) {
+        if (ModularScreen.getCurrent() !is ResourcifyScreen) return
         event.background = TOOLTIP_BACKGROUND
         event.borderStart = TOOLTIP_BACKGROUND
         event.borderEnd = TOOLTIP_BACKGROUND
@@ -136,13 +119,19 @@ open class ResourcifyScreen(
         }
     }
 
+    internal var resizeContent: ((Int, Int) -> Unit)? = null
+
+    override fun onResize(width: Int, height: Int) {
+        resizeContent?.invoke(width, height)
+        super.onResize(width, height)
+    }
+
     internal var forward: (() -> Unit)? = null
-    internal var dismissPopup: (() -> Boolean)? = null
 
     override fun onMousePressed(mouseButton: Int): Boolean = when (mouseButton) {
         3 -> onKeyPressed('\u0000', Keyboard.KEY_ESCAPE)
         4 -> {
-            if (dismissPopup?.invoke() != true) forward?.invoke()
+            if (panelManager.isMainPanel(panelManager.topMostPanel)) forward?.invoke()
             true
         }
         else -> super.onMousePressed(mouseButton)
@@ -153,7 +142,11 @@ open class ResourcifyScreen(
             return super.onKeyPressed(typedChar, keyCode)
         }
 
-        if (dismissPopup?.invoke() == true) return true
+        val popup = panelManager.topMostPanel as? PopupPanel
+        if (popup != null) {
+            popup.dismiss()
+            return true
+        }
         if (getContext().isFocused) {
             getContext().removeFocus()
             return true
@@ -186,40 +179,68 @@ fun <W : Widget<W>> W.sodiumSurface(color: Int): W {
         .disableHoverThemeBackground(true)
 }
 
-fun <I : IWidget, W : ListWidget<I, W>> W.sodiumScrollbars(): W {
-    scrollDirection(
-        VerticalScrollData(false, ResourcifyStyle.SODIUM_SCROLLBAR_WIDTH)
-            .apply { texture(ResourcifyStyle.rect(ResourcifyStyle.SODIUM_SCROLLBAR_THUMB)) }
-    )
-    crossAxisAlignment(Alignment.CrossAxis.START)
-    scrollArea.scrollBarBackgroundColor = ResourcifyStyle.SODIUM_SCROLLBAR_TRACK
-    showScrollShadows(false)
-    return this
+internal class SodiumList : ListWidget<IWidget, SodiumList>() {
+    init {
+        scrollDirection(
+            VerticalScrollData(false, ResourcifyStyle.SODIUM_SCROLLBAR_WIDTH)
+                .apply { texture(ResourcifyStyle.rect(ResourcifyStyle.SODIUM_SCROLLBAR_THUMB)) }
+        )
+        crossAxisAlignment(Alignment.CrossAxis.START)
+        scrollArea.scrollBarBackgroundColor = ResourcifyStyle.SODIUM_SCROLLBAR_TRACK
+        showScrollShadows(false)
+    }
+
+    override fun getWidgetsAt(stack: IViewportStack, widgets: HoveredWidgetList, x: Int, y: Int) {
+        if (widgets.peek() !== this || !hasChildren()) return
+        // ModularUI 2.4.x passes screen coordinates to the scrollbar's local hit test.
+        // This incorrectly masks a strip of children at screen x = list width - 7.
+        val localX = stack.unTransformX(x.toFloat(), y.toFloat())
+        val localY = stack.unTransformY(x.toFloat(), y.toFloat()) - scrollY
+        if (scrollArea.scrollY?.isInsideScrollbarArea(scrollArea, localX, localY) != true) {
+            IViewport.getChildrenAt(this, stack, widgets, x, y)
+        }
+    }
+
+    private var relativeScroll: Double? = null
+
+    fun rememberScroll() {
+        val data = scrollArea.scrollY ?: return
+        val range = data.scrollSize - data.getFullVisibleSize(scrollArea)
+        if (range > 0) relativeScroll = data.scroll.toDouble() / range
+    }
+
+    override fun postResize() {
+        super.postResize()
+        val fraction = relativeScroll ?: return
+        relativeScroll = null
+        val data = scrollArea.scrollY ?: return
+        val range = data.scrollSize - data.getFullVisibleSize(scrollArea)
+        if (range > 0) data.scrollTo(scrollArea, Math.round(range * fraction).toInt())
+    }
 }
 
-fun <W : ButtonWidget<W>> W.sodiumButton(palette: ResourcifyStyle.Palette): W {
-    return background(ResourcifyStyle.rect(palette.buttonIdle))
-        .hoverBackground(ResourcifyStyle.rect(palette.buttonHover))
+fun <W : ButtonWidget<W>> W.sodiumButton(palette: ResourcifyStyle.Palette, selected: () -> Boolean = { false }): W {
+    return background(ResourcifyStyle.control(palette, false, selected))
+        .hoverBackground(ResourcifyStyle.control(palette, true, selected))
 }
 
-fun <W : ButtonWidget<W>> W.sodiumButton(palette: ResourcifyStyle.Palette, selected: () -> Boolean): W {
-    return background(ResourcifyStyle.flat(palette.buttonIdle, selected, palette.accent))
-        .hoverBackground(ResourcifyStyle.flat(palette.buttonHover, selected, palette.accent))
+fun <W : ButtonWidget<W>> W.sodiumTab(palette: ResourcifyStyle.Palette, selected: () -> Boolean): W {
+    return background(ResourcifyStyle.control(palette, false, selected, palette.panelInset))
+        .hoverBackground(ResourcifyStyle.control(palette, true, selected))
 }
 
 fun <W : ButtonWidget<W>> W.sodiumIconButton(palette: ResourcifyStyle.Palette): W {
-    return disableThemeBackground(true)
-        .disableHoverThemeBackground(true)
+    return disableThemeBackground(true).hoverBackground(ResourcifyStyle.control(palette, true))
 }
 
 fun <W : ButtonWidget<W>> W.sodiumSelectorItem(palette: ResourcifyStyle.Palette, selected: () -> Boolean): W {
-    return background(ResourcifyStyle.flat(ResourcifyStyle.SELECTOR_ITEM_IDLE, selected, palette.accent))
-        .hoverBackground(ResourcifyStyle.flat(ResourcifyStyle.SELECTOR_ITEM_HOVER, selected, palette.accent))
+    return background(ResourcifyStyle.control(palette, false, selected, palette.panelRaised))
+        .hoverBackground(ResourcifyStyle.control(palette, true, selected))
 }
 
 fun <W : TextFieldWidget> W.sodiumTextField(palette: ResourcifyStyle.Palette): W {
-    background(ResourcifyStyle.rect(palette.field))
-    hoverBackground(ResourcifyStyle.rect(palette.fieldHover))
+    background(ResourcifyStyle.control(palette, false, { isFocused }, palette.field))
+    hoverBackground(ResourcifyStyle.control(palette, true))
     setTextColor(palette.textPrimary)
     hintColor(palette.textSecondary)
     setMarkedColor(palette.accent)

@@ -145,7 +145,7 @@ public class MixinGuiScreenResourcePacks extends GuiScreen implements PackListRe
         boolean deleted = PackOverlayRenderer.INSTANCE.handleDeleteClick(mouseX, mouseY, mouseButton, () -> {
             // Re-display a fresh resource-pack screen so the deleted entry
             // disappears from the list immediately. Captured parent because
-            // the call may run after the GuiYesNo dialog replaces `this`.
+            // the call may run after the deletion dialog replaces `this`.
             Minecraft.getMinecraft()
                 .displayGuiScreen(new GuiScreenResourcePacks(parent));
             return kotlin.Unit.INSTANCE;

@@ -23,6 +23,15 @@ import industries.angelic.vintageresourcify.VintageResourcify
 import industries.angelic.vintageresourcify.config.Config
 import industries.angelic.vintageresourcify.config.UpdateChimeState
 import industries.angelic.vintageresourcify.gui.ResourcifyStyle
+import industries.angelic.vintageresourcify.gui.OPTION_HEIGHT
+import industries.angelic.vintageresourcify.gui.SELECTOR_HEIGHT
+import industries.angelic.vintageresourcify.gui.compactTags
+import industries.angelic.vintageresourcify.gui.releaseDay
+import industries.angelic.vintageresourcify.gui.releaseSummary
+import industries.angelic.vintageresourcify.gui.releaseTitle
+import industries.angelic.vintageresourcify.gui.selectorText
+import industries.angelic.vintageresourcify.gui.versionOptions
+import industries.angelic.vintageresourcify.gui.pack.SettingsLayout.Companion.IGNORED_ROW_HEIGHT
 import industries.angelic.vintageresourcify.gui.browsepage.BrowseScreen
 import industries.angelic.vintageresourcify.mixins.early.minecraft.PackScreenAccessor
 import industries.angelic.vintageresourcify.platform.Platform
@@ -72,22 +81,15 @@ object PackScreensAddition {
     private const val PANEL_PADDING = 10
     private const val PANEL_MARGIN = 12
     private const val ROW_HEIGHT = 46
-    private const val SETTINGS_PANEL_WIDTH = 400
-    private const val SETTINGS_PANEL_HEIGHT = 282
-    private const val SETTINGS_DROPDOWN_ROW_HEIGHT = 14
-    private const val SETTINGS_DROPDOWN_ROWS = 8
-    private const val SETTINGS_IGNORED_ROW_HEIGHT = 38
-    private const val TEXT_BUTTON_HEIGHT = 22
+    private const val TEXT_BUTTON_HEIGHT = SELECTOR_HEIGHT
     private const val BADGE_HEIGHT = 14
     private const val PROGRESS_HEIGHT = 8
-    private const val UPDATE_SCREEN_SCRIM = 0xD8000000.toInt()
 
     private val PLUS_TEXTURE = ResourceLocation(VintageResourcify.MODID, "plus.png")
     private val UPDATE_TEXTURE = ResourceLocation(VintageResourcify.MODID, "update.png")
     private val PICK_FILE_TEXTURE = ResourceLocation(VintageResourcify.MODID, "pick_file.png")
     private val PASSWORD_EYE_TEXTURE = ResourceLocation(VintageResourcify.MODID, "password_eye.png")
     private val BUTTON_PRESS_SOUND = ResourceLocation("gui.button.press")
-    private val DOWNLOAD_CHIME_SOUND = ResourceLocation(VintageResourcify.MODID, "download_chime")
     private val IMPORT_CHIME_SOUND = ResourceLocation(VintageResourcify.MODID, "import_chime")
     private val UPDATE_CHIME_SOUND = ResourceLocation(VintageResourcify.MODID, "update_chime")
 
@@ -105,7 +107,7 @@ object PackScreensAddition {
     private var wrappedText = ""
     private var changeWidth = 0
     private var changeLines = emptyList<String>()
-    private var changeScroll = 0
+    private val changeScroll = PopupScroll(3)
     private var settingsFailed = false
     private var settingsReturnToPanel = false
     @Volatile private var checkInProgress = false
@@ -115,7 +117,7 @@ object PackScreensAddition {
     @Volatile private var panelType: ProjectType? = null
     @Volatile private var panelFolder: File? = null
     @Volatile private var updateStatusText: String = ""
-    @Volatile private var updateScroll = 0
+    private val updateScroll = PopupScroll()
     @Volatile private var updateTotal = 0
     @Volatile private var updateCompleted = 0
     @Volatile private var packSettingsOpen = false
@@ -131,8 +133,8 @@ object PackScreensAddition {
     @Volatile private var settingsTrackOptions: List<String?> = listOf(null)
     @Volatile private var settingsTrackNames: Map<String, String> = emptyMap()
     @Volatile private var settingsDropdownOpen = false
-    @Volatile private var settingsDropdownScroll = 0
-    @Volatile private var settingsIgnoredScroll = 0
+    private val settingsDropdownScroll = PopupScroll(3)
+    private val settingsIgnoredScroll = PopupScroll()
     @Volatile private var settingsRequestToken = 0
     @Volatile private var directUpdateOpen = false
     @Volatile private var directUpdateType: ProjectType? = null
@@ -277,14 +279,8 @@ object PackScreensAddition {
     }
 
     fun onMouseClick(mouseX: Int, mouseY: Int, button: Int, type: ProjectType, folder: File, screen: GuiScreen): Boolean {
-        if (directUpdateOpen || PackDropOverlay.isOpen()) return true
+        if (shouldMaskParentMouse(type, folder)) return onOpenPopupClick(mouseX, mouseY, button)
         if (button != 0) return false
-        if (packSettingsOpen && matchesSettings(type, folder)) {
-            return handlePackSettingsClick(mouseX, mouseY)
-        }
-        if (updatePanelOpen && matchesPanel(type, folder)) {
-            return handleUpdatePanelClick(mouseX, mouseY, type, folder)
-        }
 
         val plus = plusOrigin() ?: return false
         if (isInside(mouseX, mouseY, plus.first, plus.second, BUTTON_SIZE, BUTTON_SIZE)) {
@@ -319,67 +315,53 @@ object PackScreensAddition {
         return false
     }
 
+    private fun activeScroll(): PopupScroll? = when {
+        PackDropOverlay.isOpen() || directUpdateOpen -> null
+        packSettingsOpen && settingsDropdownOpen -> settingsDropdownScroll
+        packSettingsOpen && settingsTab == SettingsTab.CHANGES -> changeScroll
+        packSettingsOpen && settingsTab == SettingsTab.IGNORED -> settingsIgnoredScroll
+        packSettingsOpen -> null
+        updatePanelOpen -> updateScroll
+        else -> null
+    }
+
+    // GuiScreen hooks also run on unrelated screens after navigation.
+    private fun popupVisible(): Boolean {
+        if (packSettingsOpen && !isSettingsVisibleOnCurrentScreen()) closePackSettings()
+        if (updatePanelOpen && !isPanelVisibleOnCurrentScreen()) updatePanelOpen = false
+        return hasOpenPopup()
+    }
+
     fun onKeyTyped(keyCode: Int): Boolean {
-        if (PackDropOverlay.isOpen()) {
-            if (keyCode == Keyboard.KEY_ESCAPE) PackDropOverlay.dismiss()
+        if (!popupVisible()) return false
+        if (keyCode != Keyboard.KEY_ESCAPE) {
+            activeScroll()?.key(keyCode)
             return true
         }
-        if (directUpdateOpen) return true
-        if (packSettingsOpen) {
-            if (!isSettingsVisibleOnCurrentScreen()) {
-                closePackSettings()
-                return false
+        activeScroll()?.release()
+        when {
+            PackDropOverlay.isOpen() -> PackDropOverlay.dismiss()
+            directUpdateOpen -> Unit
+            packSettingsOpen -> when {
+                settingsDropdownOpen -> settingsDropdownOpen = false
+                settingsTab == SettingsTab.CHANGES -> settingsTab = SettingsTab.UPDATES
+                !settingsUpdating -> closePackSettings()
             }
-            if (keyCode == Keyboard.KEY_ESCAPE) {
-                if (settingsDropdownOpen) settingsDropdownOpen = false
-                else if (settingsTab == SettingsTab.CHANGES) settingsTab = SettingsTab.UPDATES
-                else if (!settingsUpdating) closePackSettings()
-                return true
-            }
-            return false
+            !updateInProgress -> updatePanelOpen = false
         }
-        if (!updatePanelOpen) return false
-        if (!isPanelVisibleOnCurrentScreen()) {
-            updatePanelOpen = false
-            return false
-        }
-        if (keyCode == Keyboard.KEY_ESCAPE) {
-            if (!updateInProgress) {
-                updatePanelOpen = false
-            }
-            return true
-        }
-        return false
+        return true
     }
 
     fun onMouseInput(): Boolean {
-        if (PackDropOverlay.isOpen()) return true
-        if (directUpdateOpen) return false
-        if (packSettingsOpen) return handlePackSettingsMouseInput()
-        if (!updatePanelOpen) return false
-        if (!isPanelVisibleOnCurrentScreen()) {
-            updatePanelOpen = false
-            return false
-        }
-        val wheel = Mouse.getEventDWheel()
-        if (wheel == 0) return false
+        if (!hasOpenPopup()) return false
+        if (Mouse.getEventButton() == 0 && !Mouse.getEventButtonState()) activeScroll()?.release()
+        // Leave normal presses for mouseClicked, including the host mod's delegated clicks.
+        return onPopupScroll(Mouse.getEventDWheel())
+    }
 
-        val mc = Minecraft.getMinecraft()
-        val screen = mc.currentScreen ?: return false
-        val mouseX = Mouse.getEventX() * screen.width / mc.displayWidth
-        val mouseY = screen.height - Mouse.getEventY() * screen.height / mc.displayHeight - 1
-        val panelW = PANEL_WIDTH.coerceAtMost(screen.width - PANEL_MARGIN * 2).coerceAtLeast(240)
-        val panelH = PANEL_HEIGHT.coerceAtMost(screen.height - PANEL_MARGIN * 2).coerceAtLeast(170)
-        val panelX = (screen.width - panelW) / 2
-        val panelY = (screen.height - panelH) / 2
-        val listX = panelX + PANEL_PADDING
-        val listY = panelY + 36
-        val listW = panelW - PANEL_PADDING * 2
-        val listH = panelH - 78
-        val maxScroll = maxScroll(entriesSnapshot().size, listH)
-        if (maxScroll > 0 && isInside(mouseX, mouseY, listX, listY, listW, listH)) {
-            updateScroll = (updateScroll - wheelDirection(wheel)).coerceIn(0, maxScroll)
-        }
+    private fun onPopupScroll(delta: Int): Boolean {
+        if (delta == 0 || !popupVisible()) return false
+        activeScroll()?.wheel(delta)
         return true
     }
 
@@ -397,8 +379,9 @@ object PackScreensAddition {
      */
     fun onOpenPopupClick(mouseX: Int, mouseY: Int, button: Int): Boolean {
         if (!hasOpenPopup()) return false
-        if (button != 0) return true
-        if (directUpdateOpen) return true
+        if (button == 3) return onKeyTyped(Keyboard.KEY_ESCAPE)
+        if (button != 0 || directUpdateOpen || PackDropOverlay.isOpen()) return true
+        if (activeScroll()?.press(mouseX, mouseY) == true) return true
         if (packSettingsOpen) return handlePackSettingsClick(mouseX, mouseY)
         if (updatePanelOpen) {
             val type = panelType ?: return true
@@ -426,8 +409,8 @@ object PackScreensAddition {
         settingsCandidate = null
         settingsTab = SettingsTab.UPDATES
         settingsDropdownOpen = false
-        settingsDropdownScroll = 0
-        settingsIgnoredScroll = 0
+        settingsDropdownScroll.reset()
+        settingsIgnoredScroll.reset()
         val cached = entriesSnapshot().firstOrNull { sameFile(it.oldFile, file) && it.localEntry == entry && it.status != UpdateStatus.UPDATED }
         settingsBrowser = cached?.browser
         if (completed) {
@@ -489,7 +472,7 @@ object PackScreensAddition {
                 if (panelType != type || !matchesDirectUpdate(type, panelFolder ?: return@runClientSync)) return@runClientSync
                 if (result == UpdateStatus.UPDATED) {
                     removeCachedCandidate(file)
-                    playDownloadChime()
+                    ResourcifySounds.downloadComplete()
                     showSettings(folder, file, type, completed = true)
                 } else if (result == UpdateStatus.FAILED || result == UpdateStatus.BROWSER) {
                     openPackSettings(folder, file, type)
@@ -521,7 +504,7 @@ object PackScreensAddition {
     }
 
     /** Returning from a project must not offer the old replacement again. */
-    internal fun installedFromBrowser(type: ProjectType, file: File) {
+    internal fun packChangedInBrowser(type: ProjectType, file: File) {
         if (panelType != type) return
         if (checkInProgress) {
             checkGeneration++
@@ -683,7 +666,7 @@ object PackScreensAddition {
         lastScan = null
         synchronized(updateLock) {
             updateEntries.clear()
-            updateScroll = 0
+            updateScroll.reset()
         }
         updateStatusText = localize("resourcify.updates.checking")
         Thread({
@@ -843,13 +826,13 @@ object PackScreensAddition {
         settingsLoading = true
         settingsCandidate = null
         settingsStatus = localize("resourcify.pack_settings.loading")
+        loadTrackOptions(entry, type, token)
         if (service == null || !DistributionPolicy.canDownloadFrom(entry.platform)) {
             settingsLoading = false
             settingsFailed = true
             settingsStatus = localize("resourcify.pack_settings.unavailable")
             return
         }
-        loadTrackOptions(entry, type, token)
         Thread({
             val track = entry.updateTrack.takeUnless { allVersions }
             val map = try {
@@ -880,23 +863,16 @@ object PackScreensAddition {
     }
 
     private fun loadTrackOptions(entry: LocalIndex.Entry, type: ProjectType, token: Int) {
-        settingsTrackOptions = listOf(null, Platform.getMcVersion(), entry.updateTrack).distinct()
+        val current = Platform.getMcVersion()
+        val known = entry.minecraftVersions.orEmpty() + listOfNotNull(entry.updateTrack, current)
+        settingsTrackOptions = versionOptions(known, current)
         settingsTrackNames = emptyMap()
-        val service = ServiceRegistry.getAllServices().firstOrNull { it.getPlatformId() == entry.platform && it.isProjectTypeSupported(type) } ?: return
+        val service = ServiceRegistry.getServiceById(entry.platform)?.takeIf { it.isProjectTypeSupported(type) } ?: return
         service.getMinecraftVersions().exceptionally { emptyMap() }.thenAccept { versionNames ->
             runClientSync {
                 if (token != settingsRequestToken || !packSettingsOpen) return@runClientSync
-                val currentMinecraftVersion = Platform.getMcVersion()
-                val versions = (versionNames.keys + entry.minecraftVersions.orEmpty() +
-                    listOfNotNull(entry.updateTrack, currentMinecraftVersion)).distinct()
-                    .sortedWith(Comparator(::compareMinecraftVersionsDesc))
                 settingsTrackNames = versionNames
-                settingsTrackOptions = listOf<String?>(null, currentMinecraftVersion) +
-                    versions.filterNot { it == currentMinecraftVersion }
-                settingsDropdownScroll = settingsDropdownScroll.coerceIn(
-                    0,
-                    (settingsTrackOptions.size - SETTINGS_DROPDOWN_ROWS).coerceAtLeast(0),
-                )
+                settingsTrackOptions = versionOptions(versionNames.keys + known, current)
             }
         }
     }
@@ -911,38 +887,52 @@ object PackScreensAddition {
 
     private fun drawPackSettings(screen: GuiScreen, mouseX: Int, mouseY: Int) {
         val fr = Minecraft.getMinecraft().fontRenderer ?: return
-        val style = ResourcifyStyle.palette("default")
+        val style = ResourcifyStyle.palette
         val layout = settingsLayout(screen)
-        Gui.drawRect(0, 0, screen.width, screen.height, UPDATE_SCREEN_SCRIM)
+        Gui.drawRect(0, 0, screen.width, screen.height, style.overlayScrim)
         Gui.drawRect(layout.panelX, layout.panelY, layout.panelX + layout.panelW, layout.panelY + layout.panelH, style.panelRaised)
 
         val fileName = settingsFile?.name.orEmpty()
         settingsFile?.let { PackOverlayRenderer.drawPackIcon(it, layout.panelX + PANEL_PADDING, layout.panelY + 7, 32) }
         val headingX = layout.panelX + PANEL_PADDING + 40
-        fr.drawString(localize("resourcify.pack_settings.title"), headingX, layout.panelY + 9, style.textPrimary, false)
+        fr.drawString("§l" + localize("resourcify.pack_settings.title"), headingX, layout.panelY + 9, style.textPrimary, false)
         val installedVersion = settingsEntry?.let { LocalIndex.installedVersionLabel(it) }
             ?: localize("resourcify.common.unknown")
-        val subtitle = "${localize("resourcify.pack_settings.installed_version", installedVersion)}  •  $fileName"
+        val subtitle = "${localize("resourcify.pack_settings.installed_version", installedVersion)} · $fileName"
         fr.drawString(trimToWidth(fr, subtitle, layout.panelW - PANEL_PADDING * 2 - 40), headingX, layout.panelY + 21, style.textSecondary, false)
 
-        fr.drawString(localize("resourcify.pack_settings.track_label"), layout.panelX + PANEL_PADDING, layout.trackY + 7, style.textSecondary, false)
-        val track = settingsEntry?.updateTrack
-        val trackText = (if (settingsOneTime) localize(if (settingsLoading) "resourcify.pack.one_time" else "resourcify.pack.one_time_done")
-            else trackDisplayName(track)) + "  v"
+        fr.drawString(trimToWidth(fr, localize("resourcify.browse.minecraft_version"), layout.trackX - layout.panelX - PANEL_PADDING - 4), layout.panelX + PANEL_PADDING, layout.trackY + (TEXT_BUTTON_HEIGHT - fr.FONT_HEIGHT) / 2, style.textSecondary, false)
+        val trackText = trackButtonText()
+        val selector = selectorText(trackText, layout.trackW)
+        val trackHovered = !settingsLoading && !settingsUpdating && isInside(mouseX, mouseY, layout.trackX, layout.trackY, layout.trackW, TEXT_BUTTON_HEIGHT)
+        if (trackHovered && !settingsDropdownOpen && !selector.startsWith(trackText)) {
+            PackOverlayRenderer.queueTooltip(trackText, mouseX, mouseY)
+        }
         drawTextButton(
             layout.trackX, layout.trackY, layout.trackW, TEXT_BUTTON_HEIGHT,
-            trimToWidth(fr, trackText, layout.trackW - 8),
+            selector,
             enabled = !settingsLoading && !settingsUpdating,
-            hover = !settingsLoading && !settingsUpdating && isInside(mouseX, mouseY, layout.trackX, layout.trackY, layout.trackW, TEXT_BUTTON_HEIGHT),
+            hover = trackHovered,
             style = style,
         )
 
+        if (settingsDropdownOpen) {
+            drawSettingsBody(layout, -1, -1, style)
+            Gui.drawRect(layout.panelX, layout.menuY, layout.panelX + layout.panelW, layout.panelY + layout.panelH, style.overlayScrim)
+            drawSettingsTrackDropdown(layout, mouseX, mouseY, style)
+        } else {
+            drawSettingsBody(layout, mouseX, mouseY, style)
+        }
+    }
+
+    private fun drawSettingsBody(layout: SettingsLayout, mouseX: Int, mouseY: Int, style: ResourcifyStyle.Palette) {
+        val fr = Minecraft.getMinecraft().fontRenderer
         drawTextButton(layout.updatesTabX, layout.tabsY, layout.tabW, TEXT_BUTTON_HEIGHT,
-            localize("resourcify.pack_settings.updates_tab"), true,
-            settingsTab == SettingsTab.UPDATES || isInside(mouseX, mouseY, layout.updatesTabX, layout.tabsY, layout.tabW, TEXT_BUTTON_HEIGHT), style)
+            (if (settingsTab == SettingsTab.CHANGES) "< " else "") + localize("resourcify.pack_settings.updates_tab"), true,
+            isInside(mouseX, mouseY, layout.updatesTabX, layout.tabsY, layout.tabW, TEXT_BUTTON_HEIGHT), style, selected = settingsTab == SettingsTab.UPDATES, idle = style.panelInset)
         drawTextButton(layout.ignoredTabX, layout.tabsY, layout.tabW, TEXT_BUTTON_HEIGHT,
             localize("resourcify.pack_settings.ignored_tab_count", settingsIgnoredUpdates().size), true,
-            settingsTab == SettingsTab.IGNORED || isInside(mouseX, mouseY, layout.ignoredTabX, layout.tabsY, layout.tabW, TEXT_BUTTON_HEIGHT), style)
+            isInside(mouseX, mouseY, layout.ignoredTabX, layout.tabsY, layout.tabW, TEXT_BUTTON_HEIGHT), style, selected = settingsTab == SettingsTab.IGNORED, idle = style.panelInset)
 
         val undoX = layout.ignoredTabX + layout.tabW + 4
         settingsEntry?.backup?.let { backup ->
@@ -967,14 +957,10 @@ object PackScreensAddition {
             }
             val lines = changeLines
             val visible = (layout.contentH - 8) / 10
-            val max = (lines.size - visible).coerceAtLeast(0)
-            changeScroll = changeScroll.coerceIn(0, max)
-            lines.drop(changeScroll).take(visible).forEachIndexed { i, line ->
+            changeScroll.layout(layout.contentX + layout.contentW, layout.contentY, layout.contentH, lines.size, visible)
+            drawScrollBar(changeScroll, mouseX, mouseY)
+            lines.subList(changeScroll.offset, minOf(lines.size, changeScroll.offset + visible)).forEachIndexed { i, line ->
                 fr.drawString(line, layout.contentX + 7, layout.contentY + 5 + 10 * i, style.textPrimary, false)
-            }
-            if (max > 0) {
-                val top = layout.contentY + (layout.contentH - 10) * changeScroll / max
-                Gui.drawRect(layout.contentX + layout.contentW - 5, top, layout.contentX + layout.contentW, top + 10, style.accent)
             }
         } else if (settingsTab == SettingsTab.UPDATES) {
             drawSettingsUpdateContent(layout, mouseX, mouseY, style)
@@ -984,22 +970,21 @@ object PackScreensAddition {
 
         if (settingsUpdating) {
             val progress = currentDownloadUrl?.let { DownloadManager.getProgress(it) } ?: 0f
-            drawProgressBar(layout.panelX + PANEL_PADDING, layout.bottomY + 7, layout.panelW - PANEL_PADDING * 2 - 66, progress, style)
+            drawProgressBar(layout.closeX + layout.closeW + 8, layout.bottomY + (TEXT_BUTTON_HEIGHT - PROGRESS_HEIGHT) / 2, layout.contentW - layout.closeW - 8, progress, style)
         } else {
             drawTextButton(layout.checkX, layout.bottomY, layout.checkW, TEXT_BUTTON_HEIGHT,
                 localize(if (settingsFailed && settingsCandidate == null) "resourcify.download.retry" else "resourcify.pack_updates.check"), !settingsLoading,
                 !settingsLoading && isInside(mouseX, mouseY, layout.checkX, layout.bottomY, layout.checkW, TEXT_BUTTON_HEIGHT), style)
-            val x = layout.checkX + layout.checkW + 5
-            val width = layout.closeX - x - 5
-            val label = if (settingsEntry?.allowPrereleases == true) "resourcify.pack.include_beta" else "resourcify.pack.stable"
-            drawTextButton(x, layout.bottomY, width, TEXT_BUTTON_HEIGHT, trimToWidth(fr, localize(label), width - 6),
-                !settingsLoading, !settingsLoading && isInside(mouseX, mouseY, x, layout.bottomY, width, TEXT_BUTTON_HEIGHT), style)
+            val x = layout.preferenceX
+            val width = layout.preferenceW
+            val checked = settingsEntry?.allowPrereleases == true
+            val label = (if (checked) "[x] " else "[ ] ") + localize("resourcify.pack.prereleases")
+            drawTextButton(x, layout.bottomY, width, TEXT_BUTTON_HEIGHT, label,
+                !settingsLoading, isInside(mouseX, mouseY, x, layout.bottomY, width, TEXT_BUTTON_HEIGHT), style, selected = checked)
         }
         drawTextButton(layout.closeX, layout.bottomY, layout.closeW, TEXT_BUTTON_HEIGHT,
             localize("resourcify.screens.close"), !settingsUpdating,
             !settingsUpdating && isInside(mouseX, mouseY, layout.closeX, layout.bottomY, layout.closeW, TEXT_BUTTON_HEIGHT), style)
-
-        if (settingsDropdownOpen) drawSettingsTrackDropdown(layout, mouseX, mouseY, style)
     }
 
     private fun drawSettingsUpdateContent(
@@ -1021,46 +1006,42 @@ object PackScreensAddition {
         }
         val browser = settingsBrowser != null
         val pick = browser && candidate.getSha1().isNotBlank()
+        val release = releaseTitle(candidate.getName(), candidate.getVersionNumber())
         val title = when {
             settingsFailed -> settingsStatus
             browser -> localize(if (pick) "resourcify.download.browser_required" else "resourcify.download.no_hash")
-            else -> versionLabel(candidate)
+            else -> release
         }
-        fr.drawString(trimToWidth(fr, title, layout.contentW - 16),
-            x, y, if (settingsFailed) 0xFFFF7777.toInt() else style.textPrimary, false)
-        fr.drawString(
-            trimToWidth(
-                fr,
-                localize("resourcify.pack_settings.marked_for", minecraftVersionsLabel(candidate.getMinecraftVersions())),
-                layout.contentW - 16,
-            ),
-            x,
-            y + 14,
-            style.textSecondary,
-            false,
-        )
+        val textW = layout.contentW - 16
+        drawDatedLine(title, releaseDay(candidate.getReleaseDate()), x, y, textW,
+            if (settingsFailed) 0xFFFF7777.toInt() else style.textPrimary)
         val compatibility = PackCompatibility.assess(settingsType ?: return, candidate, settingsEntry?.allowPrereleases == true)
         val safe = compatibility == PackCompatibility.MATCH
-        fr.drawString(
-            trimToWidth(fr, localize(compatibility.label) + " - " + candidate.getVersionType().localizedName, layout.contentW - 16),
-            x,
-            y + 29,
-            if (safe) style.accent else 0xFFFFC266.toInt(),
-            false,
-        )
-        val buttonY = layout.contentY + layout.contentH - TEXT_BUTTON_HEIGHT - 7
-        val ignoreW = minOf(112, (layout.contentW - 120) / 2)
-        drawTextButton(x, buttonY, ignoreW, TEXT_BUTTON_HEIGHT, localize(if (pick) "resourcify.download.pick_short" else "resourcify.pack_updates.ignore_version"), true,
-            isInside(mouseX, mouseY, x, buttonY, ignoreW, TEXT_BUTTON_HEIGHT), style)
-        val updateW = 96
-        val updateX = layout.contentX + layout.contentW - updateW - 8
-        val changesX = x + ignoreW + 4
-        val changesW = updateX - changesX - 4
-        drawTextButton(changesX, buttonY, changesW, TEXT_BUTTON_HEIGHT, localize("resourcify.updates.changelog"), true,
-            isInside(mouseX, mouseY, changesX, buttonY, changesW, TEXT_BUTTON_HEIGHT), style)
-        drawTextButton(updateX, buttonY, updateW, TEXT_BUTTON_HEIGHT,
-            localize(if (browser) "resourcify.download.open_browser" else if (settingsFailed) "resourcify.download.retry" else if (safe) "resourcify.updates.update" else "resourcify.pack_updates.update_anyway"), true,
-            isInside(mouseX, mouseY, updateX, buttonY, updateW, TEXT_BUTTON_HEIGHT), style)
+        val target = if (safe) localize("resourcify.download.minecraft", Platform.getMcVersion()) else localize(compatibility.label)
+        val details = releaseSummary(candidate.getVersionType().localizedName, candidate.getFileSize(), target)
+        fr.drawString(trimToWidth(fr, details, textW), x, y + 14, if (safe) style.textSecondary else 0xFFFFC266.toInt(), false)
+        val file = if (safe) candidate.getFileName() else localize("resourcify.download.tags", minecraftVersionsLabel(candidate.getMinecraftVersions()))
+        fr.drawString(trimToWidth(fr, file, textW), x, y + 28, style.textSecondary, false)
+        if (isInside(mouseX, mouseY, x, y, textW, 39) &&
+            (title != release || !safe || fr.getStringWidth(title) > textW - 64 || fr.getStringWidth(file) > textW))
+            PackOverlayRenderer.queueTooltip(release + "\n" + candidate.getFileName(), mouseX, mouseY)
+
+        with(layout) {
+            drawTextButton(ignoreX, actionY, ignoreW, TEXT_BUTTON_HEIGHT, localize(if (pick) "resourcify.download.pick_short" else "resourcify.pack_updates.ignore_version"), true,
+                isInside(mouseX, mouseY, ignoreX, actionY, ignoreW, TEXT_BUTTON_HEIGHT), style)
+            drawTextButton(changesX, actionY, changesW, TEXT_BUTTON_HEIGHT, localize("resourcify.updates.changelog"), true,
+                isInside(mouseX, mouseY, changesX, actionY, changesW, TEXT_BUTTON_HEIGHT), style)
+            drawTextButton(updateX, actionY, updateW, TEXT_BUTTON_HEIGHT,
+                localize(if (browser) "resourcify.download.open_browser" else if (settingsFailed) "resourcify.download.retry" else if (safe) "resourcify.updates.update" else "resourcify.pack_updates.update_anyway"), true,
+                isInside(mouseX, mouseY, updateX, actionY, updateW, TEXT_BUTTON_HEIGHT), style)
+        }
+    }
+
+    private fun drawDatedLine(text: String, date: String?, x: Int, y: Int, width: Int, color: Int) {
+        val fr = Minecraft.getMinecraft().fontRenderer
+        val dateWidth = if (date == null) 0 else fr.getStringWidth(date) + 6
+        fr.drawString(trimToWidth(fr, text, width - dateWidth), x, y, color, false)
+        if (date != null) fr.drawString(date, x + width - dateWidth + 6, y, ResourcifyStyle.palette.textSecondary, false)
     }
 
     private fun drawSettingsIgnoredContent(
@@ -1071,86 +1052,74 @@ object PackScreensAddition {
     ) {
         val fr = Minecraft.getMinecraft().fontRenderer ?: return
         val ignored = settingsIgnoredUpdates()
+        val visibleRows = (layout.contentH / IGNORED_ROW_HEIGHT).coerceAtLeast(1)
+        settingsIgnoredScroll.layout(layout.contentX + layout.contentW, layout.contentY, layout.contentH, ignored.size, visibleRows)
+        drawScrollBar(settingsIgnoredScroll, mouseX, mouseY)
         if (ignored.isEmpty()) {
             fr.drawString(localize("resourcify.pack_settings.no_ignored"), layout.contentX + 8, layout.contentY + 8, style.textSecondary, false)
             return
         }
-        val visibleRows = (layout.contentH / SETTINGS_IGNORED_ROW_HEIGHT).coerceAtLeast(1)
-        settingsIgnoredScroll = settingsIgnoredScroll.coerceIn(0, (ignored.size - visibleRows).coerceAtLeast(0))
-        ignored.drop(settingsIgnoredScroll).take(visibleRows).forEachIndexed { index, ignoredUpdate ->
-            val rowY = layout.contentY + index * SETTINGS_IGNORED_ROW_HEIGHT
-            Gui.drawRect(layout.contentX, rowY, layout.contentX + layout.contentW, rowY + SETTINGS_IGNORED_ROW_HEIGHT - 1,
+        ignored.drop(settingsIgnoredScroll.offset).take(visibleRows).forEachIndexed { index, ignoredUpdate ->
+            val rowY = layout.contentY + index * IGNORED_ROW_HEIGHT
+            Gui.drawRect(layout.contentX, rowY, layout.contentX + layout.contentW - settingsIgnoredScroll.inset, rowY + IGNORED_ROW_HEIGHT - 1,
                 if (index % 2 == 0) style.rowIdle else style.rowDisabled)
-            val restoreW = 70
-            val textW = layout.contentW - restoreW - 22
-            fr.drawString(trimToWidth(fr, ignoredVersionLabel(ignoredUpdate), textW), layout.contentX + 7, rowY + 7, style.textPrimary, false)
+            val textW = layout.contentW - settingsIgnoredScroll.inset - layout.restoreW - 22
+            drawDatedLine(releaseTitle(ignoredUpdate.name, ignoredUpdate.versionNumber), releaseDay(ignoredUpdate.releaseDate),
+                layout.contentX + 7, rowY + 7, textW, style.textPrimary)
             fr.drawString(trimToWidth(fr, minecraftVersionsLabel(ignoredUpdate.minecraftVersions), textW), layout.contentX + 7, rowY + 20, style.textSecondary, false)
-            val restoreX = layout.contentX + layout.contentW - restoreW - 7
-            val restoreY = rowY + 8
-            drawTextButton(restoreX, restoreY, restoreW, TEXT_BUTTON_HEIGHT, localize("resourcify.pack_updates.restore"), true,
-                isInside(mouseX, mouseY, restoreX, restoreY, restoreW, TEXT_BUTTON_HEIGHT), style)
+            val restoreX = layout.restoreX(settingsIgnoredScroll.inset)
+            val restoreY = layout.restoreY(rowY)
+            drawTextButton(restoreX, restoreY, layout.restoreW, TEXT_BUTTON_HEIGHT, localize("resourcify.pack_updates.restore"), !settingsUpdating,
+                !settingsUpdating && isInside(mouseX, mouseY, restoreX, restoreY, layout.restoreW, TEXT_BUTTON_HEIGHT), style)
         }
     }
 
     private fun drawSettingsTrackDropdown(layout: SettingsLayout, mouseX: Int, mouseY: Int, style: ResourcifyStyle.Palette) {
-        val fr = Minecraft.getMinecraft().fontRenderer ?: return
-        val options = settingsTrackOptions.drop(settingsDropdownScroll).take(SETTINGS_DROPDOWN_ROWS)
-        val height = options.size * SETTINGS_DROPDOWN_ROW_HEIGHT + 2
-        val hasScroll = settingsTrackOptions.size > SETTINGS_DROPDOWN_ROWS
-        val optionW = layout.trackW - if (hasScroll) 7 else 2
-        Gui.drawRect(layout.trackX, layout.trackY + TEXT_BUTTON_HEIGHT, layout.trackX + layout.trackW,
-            layout.trackY + TEXT_BUTTON_HEIGHT + height, style.popup)
-        options.forEachIndexed { index, track ->
-            val y = layout.trackY + TEXT_BUTTON_HEIGHT + 1 + index * SETTINGS_DROPDOWN_ROW_HEIGHT
-            drawTextButton(layout.trackX + 1, y, optionW, SETTINGS_DROPDOWN_ROW_HEIGHT,
-                trimToWidth(fr, trackDisplayName(track), optionW - 6), true,
-                isInside(mouseX, mouseY, layout.trackX + 1, y, optionW, SETTINGS_DROPDOWN_ROW_HEIGHT), style)
-        }
-        if (hasScroll) {
-            val barX = layout.trackX + layout.trackW - 5
-            val barY = layout.trackY + TEXT_BUTTON_HEIGHT + 2
-            val barH = (height - 4).coerceAtLeast(1)
-            Gui.drawRect(barX, barY, barX + 3, barY + barH, ResourcifyStyle.SODIUM_SCROLLBAR_TRACK)
-            val thumbH = (barH * SETTINGS_DROPDOWN_ROWS / settingsTrackOptions.size).coerceAtLeast(8)
-            val maxScroll = settingsTrackOptions.size - SETTINGS_DROPDOWN_ROWS
-            val thumbY = barY + (barH - thumbH) * settingsDropdownScroll / maxScroll
-            Gui.drawRect(barX, thumbY, barX + 3, thumbY + thumbH, ResourcifyStyle.SODIUM_SCROLLBAR_THUMB)
+        val count = minOf(layout.menuRows, settingsTrackOptions.size)
+        val height = count * OPTION_HEIGHT
+        val left = layout.trackX + 2
+        val top = layout.menuY + 2
+        val right = layout.trackX + layout.trackW - 2
+        settingsDropdownScroll.layout(right, top, height, settingsTrackOptions.size, count)
+        Gui.drawRect(left - 2, top - 2, right + 2, top + height + 2, style.popup)
+        Gui.drawRect(left, top, right, top + height, style.panelRaised)
+        drawScrollBar(settingsDropdownScroll, mouseX, mouseY)
+        val width = right - left - settingsDropdownScroll.inset
+        settingsTrackOptions.drop(settingsDropdownScroll.offset).take(count).forEachIndexed { index, track ->
+            val y = top + index * OPTION_HEIGHT
+            val label = trackDisplayName(track)
+            val hovered = isInside(mouseX, mouseY, left, y, width, OPTION_HEIGHT)
+            if (hovered && Minecraft.getMinecraft().fontRenderer.getStringWidth(label) > width - 4)
+                PackOverlayRenderer.queueTooltip(label, mouseX, mouseY)
+            drawTextButton(left, y, width, OPTION_HEIGHT, label, true, hovered,
+                style, selected = track == settingsEntry?.updateTrack, idle = style.panelRaised)
         }
     }
 
     private fun handlePackSettingsClick(mouseX: Int, mouseY: Int): Boolean {
         val screen = Minecraft.getMinecraft().currentScreen ?: return true
         val layout = settingsLayout(screen)
-        if (!isInside(mouseX, mouseY, layout.panelX, layout.panelY, layout.panelW, layout.panelH)) {
+        if (!settingsDropdownOpen && !isInside(mouseX, mouseY, layout.panelX, layout.panelY, layout.panelW, layout.panelH)) {
             if (!settingsUpdating) closePackSettings()
             return true
         }
 
         if (settingsDropdownOpen) {
-            if (isInside(mouseX, mouseY, layout.trackX, layout.trackY, layout.trackW, TEXT_BUTTON_HEIGHT)) {
-                playDefaultButtonSound()
-                settingsDropdownOpen = false
-                return true
-            }
-            val options = settingsTrackOptions.drop(settingsDropdownScroll).take(SETTINGS_DROPDOWN_ROWS)
-            val dropdownY = layout.trackY + TEXT_BUTTON_HEIGHT + 1
-            options.forEachIndexed { index, track ->
-                val optionY = dropdownY + index * SETTINGS_DROPDOWN_ROW_HEIGHT
-                if (isInside(mouseX, mouseY, layout.trackX + 1, optionY, layout.trackW - 2, SETTINGS_DROPDOWN_ROW_HEIGHT)) {
-                    playDefaultButtonSound()
-                    val file = settingsFile
-                    val folder = settingsFolder
-                    if (file != null && folder != null) {
-                        LocalIndex.forFolder(folder).setUpdateTrack(file, track)
-                        settingsEntry = settingsEntry?.copy(updateTrack = track)
-                        removeCachedCandidate(file)
-                    }
-                    settingsDropdownOpen = false
-                    loadPackSettings()
-                    return true
-                }
-            }
             settingsDropdownOpen = false
+            val height = minOf(layout.menuRows, settingsTrackOptions.size) * OPTION_HEIGHT
+            val top = layout.menuY + 2
+            if (!isInside(mouseX, mouseY, layout.trackX + 2, top, layout.trackW - 4 - settingsDropdownScroll.inset, height)) return true
+            val index = settingsDropdownScroll.offset + (mouseY - top) / OPTION_HEIGHT
+            if (index !in settingsTrackOptions.indices) return true
+            val track = settingsTrackOptions[index]
+            playDefaultButtonSound()
+            if (track == settingsEntry?.updateTrack && !settingsOneTime) return true
+            val file = settingsFile ?: return true
+            val folder = settingsFolder ?: return true
+            LocalIndex.forFolder(folder).setUpdateTrack(file, track)
+            settingsEntry = settingsEntry?.copy(updateTrack = track)
+            removeCachedCandidate(file)
+            loadPackSettings()
             return true
         }
 
@@ -1159,23 +1128,20 @@ object PackScreensAddition {
             playDefaultButtonSound()
             settingsDropdownOpen = true
             val selected = settingsTrackOptions.indexOf(settingsEntry?.updateTrack).coerceAtLeast(0)
-            settingsDropdownScroll = (selected - SETTINGS_DROPDOWN_ROWS / 2).coerceIn(
-                0,
-                (settingsTrackOptions.size - SETTINGS_DROPDOWN_ROWS).coerceAtLeast(0),
-            )
+            settingsDropdownScroll.reset(selected - layout.menuRows / 2)
             return true
         }
 
         if (isInside(mouseX, mouseY, layout.updatesTabX, layout.tabsY, layout.tabW, TEXT_BUTTON_HEIGHT)) {
             playDefaultButtonSound()
             settingsTab = SettingsTab.UPDATES
-            settingsIgnoredScroll = 0
+            settingsIgnoredScroll.reset()
             return true
         }
         if (isInside(mouseX, mouseY, layout.ignoredTabX, layout.tabsY, layout.tabW, TEXT_BUTTON_HEIGHT)) {
             playDefaultButtonSound()
             settingsTab = SettingsTab.IGNORED
-            settingsIgnoredScroll = 0
+            settingsIgnoredScroll.reset()
             return true
         }
 
@@ -1187,9 +1153,8 @@ object PackScreensAddition {
             startSettingsUpdate(null)
             return true
         }
-        val preferenceX = layout.checkX + layout.checkW + 5
-        if (!settingsLoading && !settingsUpdating && isInside(mouseX, mouseY, preferenceX, layout.bottomY,
-                layout.closeX - preferenceX - 5, TEXT_BUTTON_HEIGHT)) {
+        if (!settingsLoading && !settingsUpdating && isInside(mouseX, mouseY, layout.preferenceX, layout.bottomY,
+                layout.preferenceW, TEXT_BUTTON_HEIGHT)) {
             playDefaultButtonSound()
             val index = LocalIndex.forFolder(settingsFolder ?: return true)
             val file = settingsFile ?: return true
@@ -1206,23 +1171,18 @@ object PackScreensAddition {
             }
             val candidate = settingsCandidate
             if (candidate != null && settingsEntry?.let { !isCandidateIgnored(it, candidate) } == true) {
-                val buttonY = layout.contentY + layout.contentH - TEXT_BUTTON_HEIGHT - 7
-                val ignoreX = layout.contentX + 8
-                val ignoreW = minOf(112, (layout.contentW - 120) / 2)
-                val changesX = ignoreX + ignoreW + 4
-                if (isInside(mouseX, mouseY, changesX, buttonY, layout.contentX + layout.contentW - 108 - changesX, TEXT_BUTTON_HEIGHT)) {
+                if (isInside(mouseX, mouseY, layout.changesX, layout.actionY, layout.changesW, TEXT_BUTTON_HEIGHT)) {
+                    playDefaultButtonSound()
                     showChanges(candidate)
                     return true
                 }
-                if (isInside(mouseX, mouseY, ignoreX, buttonY, ignoreW, TEXT_BUTTON_HEIGHT)) {
+                if (isInside(mouseX, mouseY, layout.ignoreX, layout.actionY, layout.ignoreW, TEXT_BUTTON_HEIGHT)) {
                     playDefaultButtonSound()
                     if (settingsBrowser != null && candidate.getSha1().isNotBlank()) startSettingsUpdate(candidate, pick = true)
                     else ignoreSettingsCandidate(candidate)
                     return true
                 }
-                val updateW = 96
-                val updateX = layout.contentX + layout.contentW - updateW - 8
-                if (isInside(mouseX, mouseY, updateX, buttonY, updateW, TEXT_BUTTON_HEIGHT)) {
+                if (isInside(mouseX, mouseY, layout.updateX, layout.actionY, layout.updateW, TEXT_BUTTON_HEIGHT)) {
                     playDefaultButtonSound()
                     val browser = settingsBrowser
                     if (browser != null) UrlOpener.openLinkPrompted(browser.toString(), screen)
@@ -1234,12 +1194,11 @@ object PackScreensAddition {
 
         if (!settingsUpdating && settingsTab == SettingsTab.IGNORED) {
             val ignored = settingsIgnoredUpdates()
-            val visibleRows = (layout.contentH / SETTINGS_IGNORED_ROW_HEIGHT).coerceAtLeast(1)
-            ignored.drop(settingsIgnoredScroll).take(visibleRows).forEachIndexed { index, ignoredUpdate ->
-                val rowY = layout.contentY + index * SETTINGS_IGNORED_ROW_HEIGHT
-                val restoreW = 70
-                val restoreX = layout.contentX + layout.contentW - restoreW - 7
-                if (isInside(mouseX, mouseY, restoreX, rowY + 8, restoreW, TEXT_BUTTON_HEIGHT)) {
+            val visibleRows = (layout.contentH / IGNORED_ROW_HEIGHT).coerceAtLeast(1)
+            ignored.drop(settingsIgnoredScroll.offset).take(visibleRows).forEachIndexed { index, ignoredUpdate ->
+                val rowY = layout.contentY + index * IGNORED_ROW_HEIGHT
+                val restoreX = layout.restoreX(settingsIgnoredScroll.inset)
+                if (isInside(mouseX, mouseY, restoreX, layout.restoreY(rowY), layout.restoreW, TEXT_BUTTON_HEIGHT)) {
                     playDefaultButtonSound()
                     restoreSettingsUpdate(ignoredUpdate.signature)
                     return true
@@ -1262,7 +1221,7 @@ object PackScreensAddition {
 
     private fun showChanges(version: IVersion) {
         settingsTab = SettingsTab.CHANGES
-        changeScroll = 0
+        changeScroll.reset()
         changeText = localize("resourcify.project.loading_changelog")
         val token = settingsRequestToken
         CompletableFuture.supplyAsync { version.getChangeLog().join() }.whenComplete { text, error ->
@@ -1276,29 +1235,6 @@ object PackScreensAddition {
                 }
             }
         }
-    }
-
-    private fun handlePackSettingsMouseInput(): Boolean {
-        if (!isSettingsVisibleOnCurrentScreen()) {
-            closePackSettings()
-            return false
-        }
-        val wheel = Mouse.getEventDWheel()
-        // Let ordinary press/release events continue to GuiScreen.mouseClicked,
-        // where the modal routes and consumes them. Only intercept wheel input.
-        if (wheel == 0) return false
-        if (settingsDropdownOpen) {
-            val max = (settingsTrackOptions.size - SETTINGS_DROPDOWN_ROWS).coerceAtLeast(0)
-            settingsDropdownScroll = (settingsDropdownScroll - wheelDirection(wheel)).coerceIn(0, max)
-        } else if (settingsTab == SettingsTab.CHANGES) {
-            changeScroll = (changeScroll - 3 * wheelDirection(wheel)).coerceAtLeast(0)
-        } else if (settingsTab == SettingsTab.IGNORED) {
-            val screen = Minecraft.getMinecraft().currentScreen ?: return true
-            val visibleRows = (settingsLayout(screen).contentH / SETTINGS_IGNORED_ROW_HEIGHT).coerceAtLeast(1)
-            val max = (settingsIgnoredUpdates().size - visibleRows).coerceAtLeast(0)
-            settingsIgnoredScroll = (settingsIgnoredScroll - wheelDirection(wheel)).coerceIn(0, max)
-        }
-        return true
     }
 
     private fun ignoreSettingsCandidate(candidate: IVersion) {
@@ -1405,7 +1341,7 @@ object PackScreensAddition {
                 settingsStatus = statusLabel(updateEntry)
                 if (result == UpdateStatus.BROWSER) settingsBrowser = updateEntry.browser
                 if (result == UpdateStatus.UPDATED) {
-                    playDownloadChime()
+                    ResourcifySounds.downloadComplete()
                     removeCachedCandidate(file)
                     settingsEntry = LocalIndex.forFolder(folder).lookupByFileName(file)
                     settingsOneTime = false
@@ -1445,50 +1381,28 @@ object PackScreensAddition {
         return entry.ignoredVersion == signature || entry.ignoredUpdates.orEmpty().any { it.signature == signature }
     }
 
-    private fun ignoredVersionLabel(update: LocalIndex.IgnoredUpdate): String = when {
-        update.versionNumber.isNullOrBlank() -> update.name
-        update.name.isBlank() || update.name == update.versionNumber -> update.versionNumber
-        else -> "${update.name} (${update.versionNumber})"
-    }
-
     private fun trackDisplayName(track: String?): String {
-        if (track == null) return localize("resourcify.pack_settings.latest_release")
-        return settingsTrackNames[track]?.takeIf { it.isNotBlank() } ?: "Minecraft $track"
+        if (track == null) return localize("resourcify.project.any_version")
+        return settingsTrackNames[track]?.takeIf { it.isNotBlank() } ?: track
     }
 
-    private fun settingsLayout(screen: GuiScreen): SettingsLayout {
-        val panelW = SETTINGS_PANEL_WIDTH.coerceAtMost(screen.width - PANEL_MARGIN * 2).coerceAtLeast(250)
-        val panelH = SETTINGS_PANEL_HEIGHT.coerceAtMost(screen.height - PANEL_MARGIN * 2).coerceAtLeast(210)
-        val panelX = (screen.width - panelW) / 2
-        val panelY = (screen.height - panelH) / 2
-        val trackLabelW = 105
-        val trackX = panelX + PANEL_PADDING + trackLabelW
-        val trackW = 190.coerceAtMost(panelW - PANEL_PADDING * 2 - trackLabelW)
-        val tabsY = panelY + 68
-        val tabW = ((panelW - PANEL_PADDING * 2 - 8) / 3).coerceAtMost(100)
-        val contentX = panelX + PANEL_PADDING
-        val contentY = tabsY + TEXT_BUTTON_HEIGHT + 4
-        val bottomY = panelY + panelH - TEXT_BUTTON_HEIGHT - PANEL_PADDING
-        val contentH = (bottomY - contentY - 6).coerceAtLeast(54)
-        return SettingsLayout(
-            panelX, panelY, panelW, panelH,
-            trackX, panelY + 39, trackW,
-            tabsY, panelX + PANEL_PADDING, panelX + PANEL_PADDING + tabW + 4, tabW,
-            contentX, contentY, panelW - PANEL_PADDING * 2, contentH,
-            panelX + PANEL_PADDING, 58,
-            panelX + panelW - PANEL_PADDING - 58, 58,
-            bottomY,
-        )
-    }
+    private fun trackButtonText(): String =
+        if (settingsOneTime) localize(if (settingsLoading) "resourcify.pack.one_time" else "resourcify.pack.one_time_done")
+        else trackDisplayName(settingsEntry?.updateTrack)
+
+    private fun settingsLayout(screen: GuiScreen) = SettingsLayout(
+        screen.width, screen.height,
+        Minecraft.getMinecraft().fontRenderer.getStringWidth(localize("resourcify.browse.minecraft_version")),
+    )
 
     private fun drawDirectUpdatePopup(screen: GuiScreen) {
         val fr = Minecraft.getMinecraft().fontRenderer ?: return
-        val style = ResourcifyStyle.palette("default")
+        val style = ResourcifyStyle.palette
         val panelW = 310.coerceAtMost(screen.width - PANEL_MARGIN * 2).coerceAtLeast(230)
         val panelH = 86
         val panelX = (screen.width - panelW) / 2
         val panelY = (screen.height - panelH) / 2
-        Gui.drawRect(0, 0, screen.width, screen.height, UPDATE_SCREEN_SCRIM)
+        Gui.drawRect(0, 0, screen.width, screen.height, style.overlayScrim)
         Gui.drawRect(panelX, panelY, panelX + panelW, panelY + panelH, style.panelRaised)
         val file = directUpdateFile
         if (file != null) PackOverlayRenderer.drawPackIcon(file, panelX + 10, panelY + 11, 48)
@@ -1512,19 +1426,35 @@ object PackScreensAddition {
         drawProgressBar(textX, panelY + 51, textW, progress, style)
     }
 
-    private fun drawUpdatePanel(type: ProjectType, folder: File, screen: GuiScreen, mouseX: Int, mouseY: Int) {
-        val mc = Minecraft.getMinecraft()
-        val fr = mc.fontRenderer ?: return
-        val style = ResourcifyStyle.palette("default")
+    private data class UpdateLayout(val x: Int, val y: Int, val width: Int, val height: Int) {
+        val listX = x + PANEL_PADDING
+        val listY = y + 36
+        val listW get() = width - PANEL_PADDING * 2 - updateScroll.inset
+        val listH = height - 78
+    }
+
+    private fun updateLayout(screen: GuiScreen, count: Int): UpdateLayout {
         val panelW = PANEL_WIDTH.coerceAtMost(screen.width - PANEL_MARGIN * 2).coerceAtLeast(240)
         val panelH = PANEL_HEIGHT.coerceAtMost(screen.height - PANEL_MARGIN * 2).coerceAtLeast(170)
         val panelX = (screen.width - panelW) / 2
         val panelY = (screen.height - panelH) / 2
+        val layout = UpdateLayout(panelX, panelY, panelW, panelH)
+        updateScroll.layout(panelX + panelW - PANEL_PADDING, layout.listY, layout.listH, count, layout.listH / ROW_HEIGHT)
+        return layout
+    }
 
-        Gui.drawRect(0, 0, screen.width, screen.height, UPDATE_SCREEN_SCRIM)
+    private fun drawUpdatePanel(type: ProjectType, folder: File, screen: GuiScreen, mouseX: Int, mouseY: Int) {
+        val mc = Minecraft.getMinecraft()
+        val fr = mc.fontRenderer ?: return
+        val style = ResourcifyStyle.palette
+        val entries = entriesSnapshot()
+        val layout = updateLayout(screen, entries.size)
+        val (panelX, panelY, panelW, panelH) = layout
+
+        Gui.drawRect(0, 0, screen.width, screen.height, style.overlayScrim)
         Gui.drawRect(panelX, panelY, panelX + panelW, panelY + panelH, style.panelRaised)
 
-        fr.drawString(localize("resourcify.pack_updates.title"), panelX + PANEL_PADDING, panelY + 8, style.textPrimary, false)
+        fr.drawString("§l" + localize("resourcify.pack_updates.title"), panelX + PANEL_PADDING, panelY + 8, style.textPrimary, false)
         val status = when {
             updateInProgress -> updateStatusText
             checkInProgress -> localize("resourcify.updates.checking")
@@ -1534,14 +1464,12 @@ object PackScreensAddition {
             fr.drawString(trimToWidth(fr, status, panelW - PANEL_PADDING * 2), panelX + PANEL_PADDING, panelY + 20, style.textSecondary, false)
         }
 
-        val listX = panelX + PANEL_PADDING
-        val listY = panelY + 36
-        val listW = panelW - PANEL_PADDING * 2
-        val listH = panelH - 78
-        val entries = entriesSnapshot()
+        val listX = layout.listX
+        val listY = layout.listY
+        val listW = layout.listW
+        val listH = layout.listH
         val scan = lastScan
-        val maxScroll = maxScroll(entries.size, listH)
-        updateScroll = updateScroll.coerceIn(0, maxScroll)
+        drawScrollBar(updateScroll, mouseX, mouseY)
 
         Gui.drawRect(listX, listY, listX + listW, listY + listH, style.panelInset)
         beginScissor(listX, listY, listW, listH, screen)
@@ -1558,7 +1486,7 @@ object PackScreensAddition {
                 }
                 fr.drawString(trimToWidth(fr, text, listW - 16), listX + 8, listY + 8, style.textSecondary, false)
             } else {
-                val first = updateScroll
+                val first = updateScroll.offset
                 val last = (first + (listH + ROW_HEIGHT - 1) / ROW_HEIGHT).coerceAtMost(entries.size)
                 for (index in first until last) {
                     drawUpdateEntry(entries[index], index, listX, listY + (index - first) * ROW_HEIGHT, listW, mouseX, if (mouseY in listY until listY + listH) mouseY else -1, style)
@@ -1567,7 +1495,6 @@ object PackScreensAddition {
         } finally {
             GL11.glDisable(GL11.GL_SCISSOR_TEST)
         }
-        drawScrollBar(listX, listY, listW, listH, entries.size, maxScroll)
         if (scan != null && scan.unmanaged > 0 && !updateInProgress) {
             val match = pendingMatch
             val label = if (match == null) lookupStatus.ifEmpty {
@@ -1658,13 +1585,13 @@ object PackScreensAddition {
         PackOverlayRenderer.drawPackIcon(entry.oldFile, iconX, iconY, 32)
         fr.drawString(trimToWidth(fr, entry.oldFile.name, textW), textX, y + 5, style.textPrimary, false)
         val installed = LocalIndex.installedVersionLabel(entry.localEntry) ?: localize("resourcify.common.unknown")
-        val version = entry.version?.let { installed + " -> " + (it.getVersionNumber() ?: it.getName()) }
+        val version = entry.version?.let { installed + " -> " + (it.getVersionNumber()?.takeIf(String::isNotBlank) ?: it.getName()) }
             ?: localize("resourcify.pack_settings.installed_version", installed)
         if (hovered && mouseX < ignoreX && !updateInProgress) {
             val details = entry.version?.takeUnless { entry.status == UpdateStatus.UPDATED }?.let { "\n" + it.getFileName() + "\n" + localize("resourcify.pack.changes") }.orEmpty()
             PackOverlayRenderer.queueTooltip(entry.oldFile.name + details, mouseX, mouseY)
         }
-        fr.drawString(trimToWidth(fr, version, textW), textX, y + 17, style.textSecondary, false)
+        drawDatedLine(version, releaseDay(entry.version?.getReleaseDate()), textX, y + 17, textW, style.textSecondary)
 
         val completed = entry.status == UpdateStatus.UPDATED
         val status = if (completed) localize("resourcify.pack.undo_version", installed) else statusLabel(entry)
@@ -1689,7 +1616,6 @@ object PackScreensAddition {
             mouseY,
             enabled = buttonEnabled,
             tooltip = localize("resourcify.pack_updates.ignore_version").takeIf { buttonEnabled },
-            accent = style.accent,
         )
         drawIconButton(
             buttonX,
@@ -1703,16 +1629,14 @@ object PackScreensAddition {
                 else if (entry.disposition == UpdateDisposition.REVIEW) "resourcify.pack.review"
                 else "resourcify.updates.update"
             ).takeIf { buttonEnabled },
-            accent = style.accent,
         )
     }
 
     private fun handleUpdatePanelClick(mouseX: Int, mouseY: Int, type: ProjectType, folder: File): Boolean {
         val screen = Minecraft.getMinecraft().currentScreen ?: return true
-        val panelW = PANEL_WIDTH.coerceAtMost(screen.width - PANEL_MARGIN * 2).coerceAtLeast(240)
-        val panelH = PANEL_HEIGHT.coerceAtMost(screen.height - PANEL_MARGIN * 2).coerceAtLeast(170)
-        val panelX = (screen.width - panelW) / 2
-        val panelY = (screen.height - panelH) / 2
+        val entries = entriesSnapshot()
+        val layout = updateLayout(screen, entries.size)
+        val (panelX, panelY, panelW, panelH) = layout
         if (!isInside(mouseX, mouseY, panelX, panelY, panelW, panelH)) {
             if (!updateInProgress) updatePanelOpen = false
             return true
@@ -1733,16 +1657,15 @@ object PackScreensAddition {
             return true
         }
 
-        val listX = panelX + PANEL_PADDING
-        val listY = panelY + 36
-        val listW = panelW - PANEL_PADDING * 2
-        val listH = panelH - 78
-        val entries = entriesSnapshot()
+        val listX = layout.listX
+        val listY = layout.listY
+        val listW = layout.listW
+        val listH = layout.listH
         if ((lastScan?.unmanaged ?: 0) > 0 && isInside(mouseX, mouseY, listX + listW - 74, listY + listH, 74, 10)) {
             findPackSource(type, folder)
             return true
         }
-        val first = updateScroll.coerceIn(0, maxScroll(entries.size, listH))
+        val first = updateScroll.offset
         val last = (first + (listH + ROW_HEIGHT - 1) / ROW_HEIGHT).coerceAtMost(entries.size)
         val hit = first + (mouseY - listY) / ROW_HEIGHT
         if (isInside(mouseX, mouseY, listX, listY, listW, listH) && hit in first until last) {
@@ -1753,6 +1676,7 @@ object PackScreensAddition {
             val ignoreX = buttonX - BUTTON_SIZE - 4
             val buttonY = rowY + (ROW_HEIGHT - BUTTON_SIZE) / 2
             if (entry.status == UpdateStatus.UPDATED || entry.issue != null) {
+                playDefaultButtonSound()
                 val undo = entry.status == UpdateStatus.UPDATED
                 showSettings(entry.folder, entry.oldFile, type, completed = undo)
                 if (undo && packSettingsOpen && settingsEntry?.backup != null &&
@@ -1848,7 +1772,7 @@ object PackScreensAddition {
                     updated == 1 -> localize("resourcify.pack_updates.result.one", updated)
                     else -> localize("resourcify.pack_updates.result.many", updated)
                 }
-                if (updated > 0) playDownloadChime()
+                if (updated > 0) ResourcifySounds.downloadComplete()
                 attempted.singleOrNull()?.takeIf { it.status == UpdateStatus.BROWSER }?.let {
                     openPackSettings(it.folder, it.oldFile, type)
                 }
@@ -1968,18 +1892,9 @@ object PackScreensAddition {
         mouseY: Int,
         enabled: Boolean,
         tooltip: String? = null,
-        accent: Int? = null,
     ) {
         val hover = enabled && isInside(mouseX, mouseY, x, y, BUTTON_SIZE, BUTTON_SIZE)
-        val background = when {
-            !enabled -> 0x33000000
-            hover -> 0x99000000.toInt()
-            else -> 0x66000000
-        }
-        Gui.drawRect(x, y, x + BUTTON_SIZE, y + BUTTON_SIZE, background)
-        if (hover && accent != null) {
-            Gui.drawRect(x, y + BUTTON_SIZE - 1, x + BUTTON_SIZE, y + BUTTON_SIZE, accent)
-        }
+        ResourcifyStyle.drawControl(ResourcifyStyle.palette, x, y, BUTTON_SIZE, BUTTON_SIZE, hover, enabled = enabled)
         Minecraft.getMinecraft().textureManager.bindTexture(texture)
         val alpha = if (enabled) 1f else 0.35f
         GL11.glColor4f(1f, 1f, 1f, alpha)
@@ -2001,23 +1916,9 @@ object PackScreensAddition {
         mouseY: Int,
         enabled: Boolean,
         tooltip: String? = null,
-        accent: Int? = null,
     ) {
         val hover = enabled && isInside(mouseX, mouseY, x, y, BUTTON_SIZE, BUTTON_SIZE)
-        Gui.drawRect(
-            x,
-            y,
-            x + BUTTON_SIZE,
-            y + BUTTON_SIZE,
-            when {
-                !enabled -> 0x33000000
-                hover -> 0x99000000.toInt()
-                else -> 0x66000000
-            },
-        )
-        if (hover && accent != null) {
-            Gui.drawRect(x, y + BUTTON_SIZE - 1, x + BUTTON_SIZE, y + BUTTON_SIZE, accent)
-        }
+        ResourcifyStyle.drawControl(ResourcifyStyle.palette, x, y, BUTTON_SIZE, BUTTON_SIZE, hover, enabled = enabled)
         Minecraft.getMinecraft().textureManager.bindTexture(PASSWORD_EYE_TEXTURE)
         GL11.glColor4f(1f, 1f, 1f, if (enabled) 1f else 0.35f)
         val iconX = x + (BUTTON_SIZE - ICON_SIZE) / 2
@@ -2030,17 +1931,10 @@ object PackScreensAddition {
         if (hover && tooltip != null) PackOverlayRenderer.queueTooltip(tooltip, mouseX, mouseY)
     }
 
-    private fun drawTextButton(x: Int, y: Int, width: Int, height: Int, text: String, enabled: Boolean, hover: Boolean, style: ResourcifyStyle.Palette) {
+    private fun drawTextButton(x: Int, y: Int, width: Int, height: Int, text: String, enabled: Boolean, hover: Boolean,
+        style: ResourcifyStyle.Palette, selected: Boolean = false, idle: Int = style.buttonIdle) {
         val fr = Minecraft.getMinecraft().fontRenderer ?: return
-        val fill = when {
-            !enabled -> style.buttonDisabled
-            hover -> style.buttonHover
-            else -> style.buttonIdle
-        }
-        Gui.drawRect(x, y, x + width, y + height, fill)
-        if (enabled && hover) {
-            Gui.drawRect(x, y + height - 1, x + width, y + height, style.accent)
-        }
+        ResourcifyStyle.drawControl(style, x, y, width, height, hover, selected, enabled, idle)
         val color = if (enabled) style.textPrimary else style.textSecondary
         val label = trimToWidth(fr, text, width - 4)
         fr.drawString(label, x + (width - fr.getStringWidth(label)) / 2, y + (height - fr.FONT_HEIGHT) / 2, color, false)
@@ -2086,15 +1980,16 @@ object PackScreensAddition {
         val closeW = if (compact) 50 else 58
         val gap = if (compact) 4 else 8
         val y = panelY + panelH - TEXT_BUTTON_HEIGHT - PANEL_PADDING
-        val closeX = panelX + panelW - PANEL_PADDING - closeW
-        val checkX = closeX - gap - checkW
+        val closeX = panelX + PANEL_PADDING
+        val updateAllX = panelX + panelW - PANEL_PADDING - updateAllW
+        val checkX = updateAllX - gap - checkW
         val checkKey = when {
             !checkInProgress && (lastScan == null || entriesSnapshot().any { it.issue == Issue.FAILED }) -> "resourcify.download.retry"
             compact -> "resourcify.pack_updates.check"
             else -> "resourcify.pack_updates.check_updates"
         }
         return BottomButtons(
-            updateAllX = panelX + PANEL_PADDING,
+            updateAllX = updateAllX,
             updateAllW = updateAllW,
             checkX = checkX,
             checkW = checkW,
@@ -2105,14 +2000,16 @@ object PackScreensAddition {
         )
     }
 
-    private fun drawScrollBar(x: Int, y: Int, width: Int, height: Int, rowCount: Int, maxScroll: Int) {
-        if (maxScroll <= 0 || rowCount <= 0) return
-        val barW = ResourcifyStyle.SODIUM_SCROLLBAR_WIDTH
-        val barX = x + width - barW
-        val thumbH = (height * (height / ROW_HEIGHT).toFloat() / rowCount.toFloat()).toInt().coerceIn(18, height)
-        val thumbY = y + ((height - thumbH) * (updateScroll.toFloat() / maxScroll.toFloat())).toInt()
-        Gui.drawRect(barX, y, barX + barW, y + height, ResourcifyStyle.SODIUM_SCROLLBAR_TRACK)
-        Gui.drawRect(barX, thumbY, barX + barW, thumbY + thumbH, ResourcifyStyle.SODIUM_SCROLLBAR_THUMB)
+    private fun drawScrollBar(scroll: PopupScroll, mouseX: Int, mouseY: Int) {
+        if (scroll.inset == 0) return
+        // Some host screens only forward clicks and wheel events.
+        if (scroll.dragging) {
+            if (Mouse.isButtonDown(0)) scroll.drag(mouseY) else scroll.release()
+        }
+        val thumbColor = if (scroll.dragging || scroll.contains(mouseX, mouseY)) ResourcifyStyle.palette.accent
+            else ResourcifyStyle.SODIUM_SCROLLBAR_THUMB
+        Gui.drawRect(scroll.left, scroll.top, scroll.right, scroll.bottom, ResourcifyStyle.SODIUM_SCROLLBAR_TRACK)
+        Gui.drawRect(scroll.left, scroll.thumbTop, scroll.right, scroll.thumbTop + scroll.thumbHeight, thumbColor)
     }
 
     private fun beginScissor(x: Int, y: Int, width: Int, height: Int, screen: GuiScreen) {
@@ -2171,10 +2068,10 @@ object PackScreensAddition {
                     val summary = if (reason == PackCompatibility.DIFFERENT_VERSION) {
                         localize("resourcify.pack_updates.needs_review", minecraftVersionsLabel(it.getMinecraftVersions()), Platform.getMcVersion())
                     } else localize(reason.label)
-                    summary + " - " + it.getVersionType().localizedName
+                    summary + " · " + it.getVersionType().localizedName
                 }.orEmpty()
                 UpdateDisposition.PROBLEM -> issueLabel(checkNotNull(entry.issue), entry.localEntry, entry.localEntry.updateTrack)
-                UpdateDisposition.SAFE -> fileSizeLabel(entry.version?.getFileSize())
+                UpdateDisposition.SAFE -> entry.version?.let { releaseSummary(it.getVersionType().localizedName, it.getFileSize()) }.orEmpty()
             }
             UpdateStatus.UPDATING -> localize("resourcify.pack_updates.status.updating")
             UpdateStatus.UPDATED -> localize("resourcify.pack_updates.status.updated")
@@ -2184,63 +2081,15 @@ object PackScreensAddition {
         }
     }
 
-    private fun minecraftVersionsLabel(versions: List<String>): String {
-        if (versions.isEmpty()) return localize("resourcify.common.unknown")
-        if (versions.size <= 3) return versions.joinToString(", ")
-        return "${versions.first()} … ${versions.last()}"
-    }
-
-    private fun compareMinecraftVersionsDesc(a: String, b: String): Int {
-        val aParts = a.split(".", "-").mapNotNull { it.toIntOrNull() }
-        val bParts = b.split(".", "-").mapNotNull { it.toIntOrNull() }
-        val length = maxOf(aParts.size, bParts.size)
-        for (i in 0 until length) {
-            val av = aParts.getOrNull(i) ?: 0
-            val bv = bParts.getOrNull(i) ?: 0
-            if (av != bv) return bv - av
-        }
-        return b.compareTo(a)
-    }
-
-    private fun versionLabel(version: IVersion): String {
-        val name = version.getName()
-        val number = version.getVersionNumber()
-        return when {
-            number.isNullOrBlank() -> name
-            name.isBlank() -> number
-            name.contains(number, ignoreCase = true) -> name
-            else -> "$name ($number)"
-        }
-    }
-
-    private fun fileSizeLabel(size: Long?): String {
-        if (size == null || size < 0) return ""
-        val units = arrayOf("B", "KB", "MB", "GB")
-        var value = size.toDouble()
-        var unit = 0
-        while (value >= 1024.0 && unit < units.size - 1) {
-            value /= 1024.0
-            unit++
-        }
-        return if (unit == 0) "${value.toLong()} ${units[unit]}" else String.format(Locale.ROOT, "%.1f %s", value, units[unit])
-    }
+    private fun minecraftVersionsLabel(versions: List<String>): String =
+        if (versions.none { it.isNotBlank() }) localize("resourcify.common.unknown")
+        else compactTags(versions, Platform.getMcVersion())
 
     private fun trimToWidth(fr: net.minecraft.client.gui.FontRenderer, text: String, maxWidth: Int): String {
         if (fr.getStringWidth(text) <= maxWidth) return text
         val suffix = "..."
         val trimmed = fr.trimStringToWidth(text, (maxWidth - fr.getStringWidth(suffix)).coerceAtLeast(0))
         return trimmed + suffix
-    }
-
-    private fun maxScroll(rowCount: Int, listH: Int): Int {
-        val visibleRows = (listH / ROW_HEIGHT).coerceAtLeast(1)
-        return (rowCount - visibleRows).coerceAtLeast(0)
-    }
-
-    private fun wheelDirection(wheel: Int): Int = when {
-        wheel > 0 -> 1
-        wheel < 0 -> -1
-        else -> 0
     }
 
     private fun scaledMousePosition(screen: GuiScreen): Pair<Int, Int> {
@@ -2261,15 +2110,11 @@ object PackScreensAddition {
         ResourcifySounds.play(UPDATE_CHIME_SOUND)
     }
 
-    private fun playDownloadChime() {
-        ResourcifySounds.play(DOWNLOAD_CHIME_SOUND)
-    }
-
     private fun playImportChime() {
-        ResourcifySounds.play(IMPORT_CHIME_SOUND)
+        ResourcifySounds.playWhenReady(IMPORT_CHIME_SOUND)
     }
 
-    private fun showToast(text: String, durationMs: Long) {
+    internal fun showToast(text: String, durationMs: Long) {
         toastText = text
         toastUntil = Minecraft.getSystemTime() + durationMs
     }
@@ -2296,7 +2141,7 @@ object PackScreensAddition {
             }
             synchronized(updateLock) {
                 updateEntries.clear()
-                updateScroll = 0
+                updateScroll.reset()
             }
             updateStatusText = ""
         }
@@ -2485,29 +2330,6 @@ object PackScreensAddition {
         val closeX: Int,
         val closeW: Int,
         val y: Int,
-    )
-
-    private data class SettingsLayout(
-        val panelX: Int,
-        val panelY: Int,
-        val panelW: Int,
-        val panelH: Int,
-        val trackX: Int,
-        val trackY: Int,
-        val trackW: Int,
-        val tabsY: Int,
-        val updatesTabX: Int,
-        val ignoredTabX: Int,
-        val tabW: Int,
-        val contentX: Int,
-        val contentY: Int,
-        val contentW: Int,
-        val contentH: Int,
-        val checkX: Int,
-        val checkW: Int,
-        val closeX: Int,
-        val closeW: Int,
-        val bottomY: Int,
     )
 
     private data class PreparedUpdate(val entry: UpdateEntry, val replacement: PackReplacement)

@@ -29,6 +29,7 @@ import industries.angelic.vintageresourcify.util.ResourcifySounds
 import industries.angelic.vintageresourcify.util.ShaderGuiHelper
 import industries.angelic.vintageresourcify.util.localize
 import net.minecraft.client.Minecraft
+import industries.angelic.vintageresourcify.gui.ResourcifyStyle
 import net.minecraft.client.gui.Gui
 import net.minecraft.client.renderer.OpenGlHelper
 import net.minecraft.client.renderer.Tessellator
@@ -56,7 +57,6 @@ object PackOverlayRenderer {
     private val GEAR_TEXTURE = ResourceLocation(VintageResourcify.MODID, "gears.png")
     private val UPDATE_TEXTURE = ResourceLocation(VintageResourcify.MODID, "update.png")
     private val DELETE_SOUND = ResourceLocation(VintageResourcify.MODID, "delete")
-    private val DELETE_WARNING_SOUND = ResourceLocation(VintageResourcify.MODID, "delete_warning")
     private val ENTRY_HOVER_SOUND = ResourceLocation(VintageResourcify.MODID, "tick")
     private val ENTRY_SELECT_SOUND = ResourceLocation(VintageResourcify.MODID, "select")
     private const val CROSS_TEX_WIDTH = 32
@@ -289,7 +289,7 @@ object PackOverlayRenderer {
             GL11.glPopAttrib()
         }
         // Capture hover so the host drawScreen can paint the tooltip on top.
-        if (mouseX in x..(x + size) && mouseY in y..(y + size)) {
+        if (mouseX in x until x + size && mouseY in y until y + size) {
             pendingTooltipText = localize("resourcify.pack.source_tooltip", displayName(platform))
             pendingTooltipX = mouseX
             pendingTooltipY = mouseY
@@ -370,7 +370,7 @@ object PackOverlayRenderer {
         mouseX: Int, mouseY: Int,
     ) {
         if (!canDeletePack(folder, file)) return
-        val hovered = mouseX in x..(x + size) && mouseY in y..(y + size)
+        val hovered = mouseX in x until x + size && mouseY in y until y + size
         GL11.glPushAttrib(GL11.GL_ENABLE_BIT or GL11.GL_COLOR_BUFFER_BIT or GL11.GL_CURRENT_BIT)
         try {
             GL11.glEnable(GL11.GL_TEXTURE_2D)
@@ -403,7 +403,7 @@ object PackOverlayRenderer {
         mouseX: Int, mouseY: Int,
     ) {
         if (LocalIndex.forFolder(folder).lookupByFileName(file) == null) return
-        val hovered = mouseX in x..(x + size) && mouseY in y..(y + size)
+        val hovered = mouseX in x until x + size && mouseY in y until y + size
         GL11.glPushAttrib(GL11.GL_ENABLE_BIT or GL11.GL_COLOR_BUFFER_BIT or GL11.GL_CURRENT_BIT)
         try {
             GL11.glEnable(GL11.GL_TEXTURE_2D)
@@ -435,8 +435,8 @@ object PackOverlayRenderer {
         mouseX: Int, mouseY: Int,
     ) {
         if (!PackScreensAddition.hasAvailableUpdate(folder, file)) return
-        val hovered = mouseX in x..(x + size) && mouseY in y..(y + size)
-        Gui.drawRect(x, y, x + size, y + size, if (hovered) 0xAA000000.toInt() else 0x66000000)
+        val hovered = mouseX in x until x + size && mouseY in y until y + size
+        ResourcifyStyle.drawControl(ResourcifyStyle.palette, x, y, size, size, hovered)
         GL11.glPushAttrib(GL11.GL_ENABLE_BIT or GL11.GL_COLOR_BUFFER_BIT or GL11.GL_CURRENT_BIT)
         try {
             GL11.glEnable(GL11.GL_TEXTURE_2D)
@@ -460,14 +460,7 @@ object PackOverlayRenderer {
         }
     }
 
-    /**
-     * Returns true if the click at [mouseX]/[mouseY] hit one of the rects
-     * recorded by [drawDeleteButton] this frame. Caller cancels the host
-     * screen's normal mouseClicked dispatch when this returns true. On a hit
-     * we hand off to a vanilla [GuiYesNo] dialog; [refresh] is invoked by
-     * the dialog's callback after the user picks Yes or No (with the file
-     * already deleted if they confirmed).
-     */
+    /** Consume overlay actions before the host can select the row underneath. */
     fun handleDeleteClick(mouseX: Int, mouseY: Int, button: Int, refresh: () -> Unit): Boolean {
         if (deleteReloadInProgress) return true
         if (PackScreensAddition.hasOpenPopup()) {
@@ -489,42 +482,16 @@ object PackOverlayRenderer {
         return true
     }
 
-    /** Shared by the legacy shader overlay and the resource-pack context menu. */
     fun confirmDelete(folder: File, file: File, displayName: String, refresh: () -> Unit) {
-        if (!canDeletePack(folder, file)) return
-        val hit = DeleteRegion(0, 0, 0, 0, folder, file, displayName)
-        val mc = Minecraft.getMinecraft()
-        playDeleteWarningSound()
-        val confirm = object : net.minecraft.client.gui.GuiYesNoCallback {
-            override fun confirmClicked(confirmed: Boolean, id: Int) {
-                if (confirmed) {
-                    deleteReloadInProgress = true
-                    var deleted = false
-                    try {
-                        deleted = performDelete(hit)
-                        refresh()
-                    } finally {
-                        ClientGuiTasks.runNextClientTick {
-                            try {
-                                if (deleted) playDeleteSound()
-                            } finally {
-                                deleteReloadInProgress = false
-                            }
-                        }
-                    }
-                } else {
-                    refresh()
-                }
+        DeletePackPrompt().show(folder, file) { deleted ->
+            // Let ModularUI finish dispatching the confirmation before replacing the screen.
+            ClientGuiTasks.runNextClientTick {
+                refresh()
+                if (!deleted) PackScreensAddition.showToast(
+                    "$displayName: " + localize("resourcify.pack.delete_failed"), durationMs = 5_000,
+                )
             }
         }
-        mc.displayGuiScreen(
-            net.minecraft.client.gui.GuiYesNo(
-                confirm,
-                localize("resourcify.pack.delete_confirm", hit.displayName),
-                localize("resourcify.pack.delete_warning"),
-                0,
-            )
-        )
     }
 
     fun isDeleteButtonAt(mouseX: Int, mouseY: Int): Boolean =
@@ -532,82 +499,77 @@ object PackOverlayRenderer {
             updateRegionAt(mouseX, mouseY) != null
 
     private fun updateRegionAt(mouseX: Int, mouseY: Int): UpdateRegion? =
-        activeUpdateRegions.firstOrNull { mouseX in it.x1..it.x2 && mouseY in it.y1..it.y2 }
-            ?: updateScratch.firstOrNull { mouseX in it.x1..it.x2 && mouseY in it.y1..it.y2 }
+        activeUpdateRegions.firstOrNull { mouseX in it.x1 until it.x2 && mouseY in it.y1 until it.y2 }
+            ?: updateScratch.firstOrNull { mouseX in it.x1 until it.x2 && mouseY in it.y1 until it.y2 }
 
     private fun settingsRegionAt(mouseX: Int, mouseY: Int): SettingsRegion? =
-        activeSettingsRegions.firstOrNull { mouseX in it.x1..it.x2 && mouseY in it.y1..it.y2 }
-            ?: settingsScratch.firstOrNull { mouseX in it.x1..it.x2 && mouseY in it.y1..it.y2 }
+        activeSettingsRegions.firstOrNull { mouseX in it.x1 until it.x2 && mouseY in it.y1 until it.y2 }
+            ?: settingsScratch.firstOrNull { mouseX in it.x1 until it.x2 && mouseY in it.y1 until it.y2 }
 
     private fun deleteRegionAt(mouseX: Int, mouseY: Int): DeleteRegion? {
-        val hit = activeRegions.firstOrNull { mouseX in it.x1..it.x2 && mouseY in it.y1..it.y2 }
-            ?: scratch.firstOrNull { mouseX in it.x1..it.x2 && mouseY in it.y1..it.y2 }
+        val hit = activeRegions.firstOrNull { mouseX in it.x1 until it.x2 && mouseY in it.y1 until it.y2 }
+            ?: scratch.firstOrNull { mouseX in it.x1 until it.x2 && mouseY in it.y1 until it.y2 }
             ?: return null
         return hit.takeIf { canDeletePack(it.folder, it.file) }
     }
 
-    private fun playDeleteWarningSound() {
-        ResourcifySounds.play(DELETE_WARNING_SOUND)
-    }
-
-    private fun playDeleteSound() {
-        ResourcifySounds.play(DELETE_SOUND)
-    }
-
-    private fun performDelete(hit: DeleteRegion): Boolean {
+    internal fun deleteConfirmed(folder: File, file: File, shader: Boolean? = null, refresh: (Boolean) -> Unit) {
+        if (deleteReloadInProgress) return
+        deleteReloadInProgress = true
+        var deleted = false
         try {
-            if (!canDeletePack(hit.folder, hit.file)) {
-                VintageResourcify.LOG.warn("Refusing to delete non-pack file {} from {}", hit.file, hit.folder)
+            deleted = performDelete(folder, file, shader)
+            refresh(deleted)
+        } finally {
+            ClientGuiTasks.runNextClientTick {
+                deleteReloadInProgress = false
+                if (deleted) ResourcifySounds.playWhenReady(DELETE_SOUND)
+            }
+        }
+    }
+
+    private fun performDelete(folder: File, file: File, shader: Boolean?): Boolean {
+        try {
+            if (!canDeletePack(folder, file)) {
+                VintageResourcify.LOG.warn("Refusing to delete non-pack file {} from {}", file, folder)
                 return false
             }
-            val members = listOf(hit.file)
-            val memberFiles = members.map(::safeCanonical).toSet()
-            // Drop Forge's open handle for resource packs before deleting.
-            // For shader packs we don't hold an open handle, and the call
-            // simply no-ops.
-            try {
-                members.forEach { industries.angelic.vintageresourcify.platform.Platform.closeResourcePack(it) }
-            } catch (_: Throwable) {
+            val isShaderFolder = shader ?: run {
+                val primary = runCatching { ShaderGuiHelper.getShaderpacksFolder() }.getOrNull()
+                primary != null && PackHostCompat.roots(ProjectType.IRIS_SHADER, primary).any { safeCanonical(it) == safeCanonical(folder) }
             }
-            // Also remove from the enabled resource-pack list in options.txt
-            // so the refreshed pack screen doesn't try to render a stale
-            // entry pointing at a now-missing file.
-            try {
-                val opts = Minecraft.getMinecraft().gameSettings
-                val names = members.map { PackHostCompat.stableName(it) }.toSet()
-                if (opts.resourcePacks.removeAll { it in names }) {
-                    opts.saveOptions()
-                }
-            } catch (e: Throwable) {
-                VintageResourcify.LOG.warn("Could not drop {} from active resource pack list", hit.file.name, e)
+            val target = safeCanonical(file)
+            val name = if (isShaderFolder) null else PackHostCompat.stableName(file)
+            // Release the ZIP handle before deleting. Leave the enabled list intact on failure.
+            if (!isShaderFolder) {
+                runCatching { industries.angelic.vintageresourcify.platform.Platform.closeResourcePack(file) }
             }
-            val deleted = deleteTarget(hit.file)
+            val deleted = deleteTarget(file)
             if (!deleted) {
-                VintageResourcify.LOG.warn("Could not delete pack {}", hit.file)
+                VintageResourcify.LOG.warn("Could not delete pack {}", file)
                 return false
             }
-            LocalIndex.forFolder(hit.folder).remove(hit.file)
+            LocalIndex.forFolder(folder).remove(file)
             // Drive the same refresh path the host screen's "Done" button
             // would. Without this, the repository / Iris keeps the deleted
             // entry loaded and the host re-renders the row.
             try {
                 val mc = Minecraft.getMinecraft()
-                val shadersFolder = try { ShaderGuiHelper.getShaderpacksFolder() } catch (_: Throwable) { null }
-                val isShaderFolder = shadersFolder != null && PackHostCompat.roots(ProjectType.IRIS_SHADER, shadersFolder).any { safeCanonical(it) == safeCanonical(hit.folder) }
                 if (isShaderFolder) {
                     // Shader pack delete: ask the active shader GUI backend
                     // to rescan and drop the active pack if it was removed.
-                    ShaderGuiHelper.reload()
+                    ShaderGuiHelper.reloadAfterDelete(file)
                 } else {
                     val repo = mc.resourcePackRepository
                     val current = ArrayList(repo.repositoryEntries)
                     val filtered = current.filter { e ->
                         (e as? industries.angelic.vintageresourcify.mixins.early.minecraft.ResourcePackRepositoryEntryAccessor)
-                            ?.resourcePackFile?.let(::safeCanonical) !in memberFiles
+                            ?.resourcePackFile?.let(::safeCanonical) != target
                     }
                     val wasEnabled = filtered.size != current.size
                     if (wasEnabled) {
                         repo.func_148527_a(filtered)
+                        if (mc.gameSettings.resourcePacks.remove(name)) mc.gameSettings.saveOptions()
                     }
                     repo.updateRepositoryEntriesAll()
                     if (wasEnabled) {
@@ -617,10 +579,10 @@ object PackOverlayRenderer {
             } catch (e: Throwable) {
                 VintageResourcify.LOG.warn("Could not refresh resources after delete", e)
             }
-            VintageResourcify.LOG.info("Deleted pack {} from {}", hit.file.name, hit.folder)
+            VintageResourcify.LOG.info("Deleted pack {} from {}", file.name, folder)
             return true
         } catch (e: Throwable) {
-            VintageResourcify.LOG.warn("Failed to delete {}", hit.file, e)
+            VintageResourcify.LOG.warn("Failed to delete {}", file, e)
             return false
         }
     }

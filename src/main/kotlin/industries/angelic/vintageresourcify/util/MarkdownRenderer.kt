@@ -25,8 +25,10 @@ import com.cleanroommc.modularui.widgets.layout.Flow
 import industries.angelic.vintageresourcify.config.Config
 import net.minecraft.client.Minecraft
 import net.minecraft.client.gui.ScaledResolution
-import net.minecraft.util.EnumChatFormatting
 import java.net.URL
+import org.commonmark.ext.gfm.tables.TableBlock
+import org.commonmark.ext.gfm.tables.TablesExtension
+import org.commonmark.node.CustomBlock
 import org.commonmark.node.AbstractVisitor
 import org.commonmark.node.BlockQuote
 import org.commonmark.node.BulletList
@@ -59,12 +61,13 @@ import org.commonmark.parser.Parser
  */
 object MarkdownRenderer {
 
-    private val parser = Parser.builder().build()
+    private val parser = Parser.builder().extensions(listOf(TablesExtension.create())).build()
     // GFM-style bare URL autolinking. CommonMark only links explicit
     // <url> / [text](url) forms, but Modrinth bodies routinely paste raw
     // URLs in paragraphs.
     private val BARE_URL = Regex("""\bhttps?://[^\s<>\[\]"']+""")
-    private val htmlTag = Regex("<[^>]+>")
+    private val htmlTag = Regex("""</?[a-zA-Z][\w-]*(?:\s[^>]*)?/?>""")
+    private val htmlBreak = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
     // Catches <img ... src="..." ... alt="..."> with attributes in any order
     // and optional self-close. Modrinth bodies frequently embed bare HTML img
     // tags (with no surrounding markdown image syntax), so converting them up
@@ -74,11 +77,9 @@ object MarkdownRenderer {
         """<img\b([^>]*?)/?>""",
         RegexOption.IGNORE_CASE
     )
-    // Match <a href="...">...<img...></a>. DOTALL because anchors often span
-    // multiple lines. Captures: href, then inner content including the img.
-    private val htmlLinkedImg = Regex(
-        """<a\b[^>]*?href\s*=\s*"([^"]*)"[^>]*>([\s\S]*?)</a>""",
-        setOf(RegexOption.IGNORE_CASE)
+    private val htmlAnchor = Regex(
+        """<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]*?)</a>""",
+        RegexOption.IGNORE_CASE
     )
     // Match markdown links whose label is one or more raw HTML images:
     // [<img .../> <img .../>](https://example.com). Without this pass, the
@@ -95,27 +96,12 @@ object MarkdownRenderer {
     private val titleWidth = Regex("""(?:^|\s)width=(\d+)(?:\s|$)""")
     private val titleHeight = Regex("""(?:^|\s)height=(\d+)(?:\s|$)""")
 
-    fun render(markdown: String, widthPx: Int): List<IWidget> {
-        // 1. Promote bare HTML <img> tags to markdown ![alt](src) so commonmark
-        //    sees them as Image nodes instead of having them stripped silently.
-        // 2. Strip remaining HTML tags (divs, br, center, etc.). Image links
-        //    have already been promoted to markdown links before this point.
-        // 3. Strip leading whitespace per line. The HTML strip leaves tabs
-        //    from the original markup, and CommonMark treats any line with
-        //    4+ leading spaces or a tab as an indented code block (rendered
-        //    in `theme.code` red).
-        // First: <a href=X> ... <img src=Y alt=Z> ... </a>  ->  [![Z](Y)](X)
-        // CommonMark renders that as a Link node wrapping an Image node, which
-        // visit(Paragraph) below picks up so the rendered image becomes
-        // clickable.
-        val withLinkedImages = htmlLinkedImg.replace(markdown) { m ->
-            val href = m.groupValues[1]
-            val inner = m.groupValues[2]
-            val imgMatch = htmlImg.find(inner) ?: return@replace m.value
-            val attrs = imgMatch.groupValues[1]
-            val src = attrValue(attrSrc, attrs) ?: return@replace ""
-            val alt = attrValue(attrAlt, attrs) ?: ""
-            "\n\n[${markdownImage(alt, src, attrs)}](${escapeDestination(href)})\n\n"
+    internal fun parse(markdown: String): Node {
+        // Keep anchors and images inline so headings and table cells survive HTML conversion.
+        val withLinkedImages = htmlAnchor.replace(markdown) { m ->
+            val href = m.groupValues.subList(1, 4).firstOrNull { it.isNotEmpty() } ?: return@replace m.value
+            val inner = m.groupValues[4].trim().replace(Regex("""\s*\n\s*"""), " ")
+            "[$inner](" + escapeDestination(href) + ")"
         }
         // Markdown link around raw HTML image(s):
         // [<img src=A/> <img src=B/>](href) -> [![alt](A)](href) [![alt](B)](href)
@@ -135,12 +121,27 @@ object MarkdownRenderer {
             val attrs = m.groupValues[1]
             val src = attrValue(attrSrc, attrs) ?: return@replace ""
             val alt = attrValue(attrAlt, attrs) ?: ""
-            "\n\n${markdownImage(alt, src, attrs)}\n\n"
+            markdownImage(alt, src, attrs)
         }
-        val cleaned = withImages.replace(htmlTag, "")
-            .lineSequence()
-            .joinToString("\n") { it.trimStart() }
-        val doc = parser.parse(cleaned)
+        val cleaned = withImages.replace(htmlBreak, "\n\n").replace(htmlTag, "")
+        return parser.parse(cleaned)
+    }
+
+    // Some READMEs center links with long strings of dashes. Only simplify
+    // paragraphs made entirely of links and decorative padding.
+    internal fun linkStrip(paragraph: Paragraph): List<Link>? {
+        val children = generateSequence(paragraph.firstChild) { it.next }.toList()
+        val links = children.filterIsInstance<Link>()
+        if (links.isEmpty() || children.size == links.size) return null
+        for (child in children) {
+            if (child is Link) continue
+            val padding = (child as? Text)?.literal?.trim() ?: return null
+            if (padding.length < 6 || padding.any { it != '-' }) return null
+        }
+        return links
+    }
+
+    internal fun render(doc: Node, widthPx: Int): List<IWidget> {
         val theme = MarkdownThemes.named(Config.instance.markdownTheme)
         val out = mutableListOf<IWidget>()
         doc.accept(BlockEmitter(out, widthPx, theme))
@@ -154,10 +155,7 @@ object MarkdownRenderer {
     ) : AbstractVisitor() {
 
         override fun visit(heading: Heading) {
-            val text = collectText(heading)
-            // Mark heading runs bold; size hints encode level visually.
-            val prefix = "§l"
-            emitLines(prefix + text + "§r", theme.heading)
+            emitInline(heading, "\u00a7l")
             if (heading.level <= 2) {
                 emitRule()
             }
@@ -165,6 +163,16 @@ object MarkdownRenderer {
         }
 
         override fun visit(paragraph: Paragraph) {
+            linkStrip(paragraph)?.let { links ->
+                val text = mutableListOf<MarkdownParagraph.Run>()
+                for (link in links) {
+                    if (text.isNotEmpty()) text += MarkdownParagraph.Run("  ·  ", "", null)
+                    collectRuns(link, "§n", link.destination, text)
+                }
+                out += MarkdownParagraph(text, width, theme)
+                spacer()
+                return
+            }
             // If the paragraph contains only image nodes (or links wrapping
             // image nodes), emit each as a block-level rendered image, with
             // the surrounding link's href attached so clicks open the URL.
@@ -190,25 +198,32 @@ object MarkdownRenderer {
                 }
                 child = child.next
             }
-            if (imageEntries.isNotEmpty() && !hasNonImage) {
+            if (imageEntries.isNotEmpty() && !hasNonImage && imageEntries.none { it.isBadge() }) {
                 emitImages(imageEntries)
+            } else {
+                emitInline(paragraph)
+            }
+            spacer()
+        }
+
+        private fun ImageEntry.isBadge(): Boolean =
+            linkUrl != null && image.destination.substringBefore('?').contains("shields.io/")
+
+        private fun runs(node: Node, styles: String = "") = mutableListOf<MarkdownParagraph.Run>().also {
+            collectRuns(node, styles, null, it)
+        }
+
+        private fun emitInline(node: Node, styles: String = "", prefix: String = "") {
+            val text = runs(node, styles)
+            if (prefix.isNotEmpty()) text.add(0, MarkdownParagraph.Run(prefix, "", null))
+            if (text.isNotEmpty()) out += MarkdownParagraph(text, width, theme)
+        }
+
+        override fun visit(customBlock: CustomBlock) {
+            if (customBlock is TableBlock) {
+                out += MarkdownTable.render(customBlock, width, theme) { runs(it) }
                 spacer()
-                return
-            }
-            if (hasInlineLink(paragraph)) {
-                val runs = mutableListOf<MarkdownParagraph.Run>()
-                collectRuns(paragraph, "", null, runs)
-                if (runs.isNotEmpty()) {
-                    out += MarkdownParagraph(runs, width, theme)
-                    spacer()
-                    return
-                }
-            }
-            val text = collectText(paragraph)
-            if (text.isNotBlank()) {
-                emitLines(text, theme.text)
-                spacer()
-            }
+            } else visitChildren(customBlock)
         }
 
         private fun emitImages(entries: List<ImageEntry>) {
@@ -223,7 +238,10 @@ object MarkdownRenderer {
                 val size = imageSizeHint(entry.image)
                 val requestedWidth = size.width?.let(::imagePixelsToGuiUnits)
                 val requestedHeight = size.height?.let(::imagePixelsToGuiUnits)
-                val widget = MarkdownImage(url, width, entry.linkUrl, requestedWidth, requestedHeight)
+                val widget = MarkdownImage(
+                    url, width, entry.linkUrl, requestedWidth, requestedHeight, collectInline(entry.image),
+                    if (entry.linkUrl != null) theme.link else theme.muted,
+                )
                 rendered += RenderedImage(widget, requestedWidth?.coerceAtMost(width) ?: width, requestedWidth != null)
             }
             if (rendered.size > 1 && rendered.all { it.hasFixedWidth }) {
@@ -261,20 +279,6 @@ object MarkdownRenderer {
                 rowWidth += image.layoutWidth
             }
             flushRow()
-        }
-
-        private fun hasInlineLink(node: Node): Boolean {
-            var c = node.firstChild
-            while (c != null) {
-                if (c is Link) {
-                    // Image-only links are handled separately above.
-                    if (imageOnlyImages(c) == null) return true
-                }
-                if (c is Text && BARE_URL.containsMatchIn(c.literal)) return true
-                if (hasInlineLink(c)) return true
-                c = c.next
-            }
-            return false
         }
 
         private fun appendTextWithAutolinks(
@@ -325,13 +329,12 @@ object MarkdownRenderer {
                     is Emphasis -> collectRuns(child, styles + "§o", linkUrl, out)
                     is Code -> out += MarkdownParagraph.Run(child.literal, styles + "§o", linkUrl)
                     is Link -> {
+                        val destination = child.destination
                         val images = imageOnlyImages(child)
                         if (images != null) {
                             images.forEach { image ->
-                                val alt = collectInline(image)
-                                if (alt.isNotEmpty()) {
-                                    out += MarkdownParagraph.Run("[$alt]", styles + "§n", child.destination)
-                                }
+                                val alt = collectInline(image).ifBlank { destination }
+                                out += MarkdownParagraph.Run(alt, styles + "\u00a7n", destination)
                             }
                         } else {
                             collectRuns(child, styles + "§n", child.destination, out)
@@ -339,9 +342,10 @@ object MarkdownRenderer {
                     }
                     is Image -> {
                         val alt = collectInline(child)
-                        if (alt.isNotEmpty()) out += MarkdownParagraph.Run("[$alt]", styles, linkUrl)
+                        if (alt.isNotEmpty()) out += MarkdownParagraph.Run(alt, styles, linkUrl)
                     }
-                    is SoftLineBreak, is HardLineBreak -> out += MarkdownParagraph.Run(" ", styles, linkUrl)
+                    is SoftLineBreak -> out += MarkdownParagraph.Run(" ", styles, linkUrl)
+                    is HardLineBreak -> out += MarkdownParagraph.Run("\n", styles, linkUrl)
                     is HtmlInline -> { /* stripped earlier */ }
                     else -> collectRuns(child, styles, linkUrl, out)
                 }
@@ -360,13 +364,19 @@ object MarkdownRenderer {
         }
 
         override fun visit(listItem: ListItem) {
-            val text = "  - " + collectText(listItem)
-            emitLines(text, theme.text)
+            var child = listItem.firstChild
+            while (child != null) {
+                if (child is Paragraph) emitInline(child, prefix = "- ") else child.accept(this)
+                child = child.next
+            }
         }
 
         override fun visit(blockQuote: BlockQuote) {
-            val text = "> " + collectText(blockQuote)
-            emitLines(text, theme.muted)
+            var child = blockQuote.firstChild
+            while (child != null) {
+                if (child is Paragraph) emitInline(child, prefix = "> ") else child.accept(this)
+                child = child.next
+            }
             spacer()
         }
 
@@ -517,60 +527,12 @@ object MarkdownRenderer {
             .replace("\"", "\\\"")
     }
 
-    /** Walk inline children of [node] and concatenate text with §-coded styles. */
-    private fun collectText(node: Node): String {
-        val sb = StringBuilder()
-        var child = node.firstChild
-        while (child != null) {
-            appendInline(child, sb)
-            child = child.next
-        }
-        return sb.toString()
-    }
-
-    private fun appendInline(node: Node, sb: StringBuilder) {
-        when (node) {
-            is Text -> sb.append(node.literal)
-            is StrongEmphasis -> wrap(node, sb, EnumChatFormatting.BOLD)
-            is Emphasis -> wrap(node, sb, EnumChatFormatting.ITALIC)
-            is Code -> sb.append("§o").append(node.literal).append("§r")
-            is Link -> {
-                val inner = collectInline(node)
-                sb.append("§n").append(inner).append("§r")
-            }
-            is Image -> {
-                val alt = collectInline(node)
-                if (alt.isNotEmpty()) sb.append("[").append(alt).append("]")
-            }
-            is SoftLineBreak, is HardLineBreak -> sb.append(' ')
-            is HtmlInline -> { /* tag bodies already stripped */ }
-            else -> {
-                var child = node.firstChild
-                while (child != null) {
-                    appendInline(child, sb)
-                    child = child.next
-                }
-            }
-        }
-    }
-
-    private fun wrap(node: Node, sb: StringBuilder, fmt: EnumChatFormatting) {
-        sb.append("§").append(fmt.formattingCode)
-        var child = node.firstChild
-        while (child != null) {
-            appendInline(child, sb)
-            child = child.next
-        }
-        sb.append("§r")
-    }
-
-    private fun collectInline(node: Node): String {
-        val sb = StringBuilder()
-        var child = node.firstChild
-        while (child != null) {
-            appendInline(child, sb)
-            child = child.next
-        }
-        return sb.toString()
+    private fun collectInline(node: Node): String = buildString {
+        node.accept(object : AbstractVisitor() {
+            override fun visit(text: Text) { append(text.literal) }
+            override fun visit(code: Code) { append(code.literal) }
+            override fun visit(softLineBreak: SoftLineBreak) { append(' ') }
+            override fun visit(hardLineBreak: HardLineBreak) { append(' ') }
+        })
     }
 }
